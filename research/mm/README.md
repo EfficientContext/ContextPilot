@@ -1,0 +1,38 @@
+# Multimodal reuse on manga (Track B)
+
+Experiments on reusing prefill work across manga pages with a vision model:
+page-level reuse (KV cache reuse when the same pages come back) and
+region-level reuse (duplicate image tokens inside and across pages).
+
+- **Model:** Qwen3.8-27B-FP8 served by vLLM (hybrid: 16 full-attention layers,
+  48 linear-attention layers; one page is about 1,150 image tokens).
+- **Data:** Re:Verse (Re:Zero manga, 308 pages, 11 chapters) and ChrOMIC.
+  **Re:Verse is research-only and must not be redistributed** (credit Yen
+  Press). No pages, captions, generated questions or figures are in this
+  repository; the scripts read them from the GPU box (`/root/mm/data`).
+
+## Results, in order
+
+| Note | What it measures | Headline |
+|---|---|---|
+| `first-look-2026-11-23.md` | Model and datasets, first RAG reuse check | The model reads manga (71% on ChrOMIC 2-page MCQ); ChrOMIC has almost no page repeats, Re:Verse does |
+| `reverse-2026-11-25.md` | Multi-page questions, page reuse with RAG, pixel duplication | 59 checked multi-page questions; RAG gets 0 to 1% cache reuse; about 29% of image tokens are pixel repeats, almost all layout |
+| `related-papers-2026-11-25.md` | Related work (42 papers) | Position-independent reuse exists for images on full-attention models and for text on hybrid models, not both |
+| `reader-a-isolation-2026-11-28.md` | Encoding each page without seeing the others (attention layers), plus CacheBlend-style repair | 50 to 28 of 59 right with no repair; 45 with half of each page recomputed |
+| `distraction-2026-11-29.md` | Accuracy with N unneeded pages, by kind | 2 extra pages already cost 4 to 12 of about 51; neighbouring pages are nearly free |
+
+## Scripts
+
+| Script | Role |
+|---|---|
+| `probe_model.py`, `reverse_probe.py`, `reverse_stats.py`, `fetch_chromic.py` | First checks and dataset download |
+| `caption_pages.py`, `page_retriever.py` | Page captions and BM25 search over them |
+| `make_questions.py`, `check_questions.py` | Generate multi-page questions and keep only those that need several pages (open answers, 0/1/2 judge) |
+| `rag_reuse.py` | RAG vs whole-chapter sessions: cache reuse, prefill time, accuracy |
+| `region_dups.py`, `pixel_dups.py` | Pixel-level duplicate tokens |
+| `isolate_pages.py` | Attention layers see one page at a time (HF transformers, custom mask) |
+| `repair_pages.py` | CacheBlend-style repair: swap isolated K/V back in for all but a share of each page's tokens |
+| `distraction.py` | Evidence pages plus unneeded pages of four kinds |
+
+The scripts expect the box layout (`/root/mm/data`, vLLM on `localhost:8000`,
+the vLLM venv at `/root/vllm`).

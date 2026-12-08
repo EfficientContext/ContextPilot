@@ -20,6 +20,8 @@ region-level reuse (duplicate image tokens inside and across pages).
 | `related-papers-2026-11-25.md` | Related work (42 papers) | Position-independent reuse exists for images on full-attention models and for text on hybrid models, not both |
 | `reader-a-isolation-2026-11-28.md` | Encoding each page without seeing the others (attention layers), plus CacheBlend-style repair | 50 to 28 of 59 right with no repair; 45 with half of each page recomputed |
 | `distraction-2026-11-29.md` | Accuracy with N unneeded pages, by kind | 2 extra pages already cost 4 to 12 of about 51; neighbouring pages are nearly free |
+| `neighbours-2026-12-07.md` | RAG that also fetches the pages next to each hit | Top 4 plus neighbours: 34 of 59 right (top 4: 19, top 12: 28, whole chapter: 31) |
+| `page-groups-2026-12-08.md` | Fetching fixed groups of pages so prompts repeat and the cache reuses them | Top 2, groups of 6: 38% of tokens from cache (neighbours: 5%), 30% less prefill, 32 vs 34 right |
 
 ## Scripts
 
@@ -28,11 +30,12 @@ region-level reuse (duplicate image tokens inside and across pages).
 | `probe_model.py`, `reverse_probe.py`, `reverse_stats.py`, `fetch_chromic.py` | First checks and dataset download |
 | `caption_pages.py`, `page_retriever.py` | Page captions and BM25 search over them |
 | `make_questions.py`, `check_questions.py` | Generate multi-page questions and keep only those that need several pages (open answers, 0/1/2 judge) |
-| `rag_reuse.py` | RAG vs whole-chapter sessions: cache reuse, prefill time, accuracy |
+| `rag_reuse.py` | RAG vs whole-chapter sessions: cache reuse, prefill time, accuracy (`--nb`, `--block`, order `extend`) |
 | `region_dups.py`, `pixel_dups.py` | Pixel-level duplicate tokens |
 | `isolate_pages.py` | Attention layers see one page at a time (HF transformers, custom mask) |
 | `repair_pages.py` | CacheBlend-style repair: swap isolated K/V back in for all but a share of each page's tokens |
 | `distraction.py` | Evidence pages plus unneeded pages of four kinds |
+| `neighbours.py` | Search hits plus their neighbouring pages, vs more hits |
 
 The scripts expect the box layout (`/root/mm/data`, vLLM on `localhost:8000`,
 the vLLM venv at `/root/vllm`).

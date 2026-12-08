@@ -11,13 +11,26 @@ Three ways to order the fetched pages in the prompt:
   seen_first  pages already sent earlier in this session first, in the order
               they were first sent, then new pages (ContextPilot-style: keep a
               stable start so more of the prompt matches an earlier one)
+  extend      ContextPilot-style "grow an earlier prompt": find the longest
+              earlier prompt of the session whose pages are all in this
+              fetch, copy its exact page order, then add the new pages in
+              reading order (reading order if none fits)
   chapter     no search: every page of the chapter in reading order (the
               "one long prompt" setup; not in the default list)
+
+Which pages to fetch (added 2026-12-08):
+  --nb W      each hit plus every page within W pages of it (same chapter)
+  --block B   cut each chapter into fixed groups of B pages in a row and fetch
+              every group that holds a hit, so two questions about the same
+              scene fetch exactly the same pages
 
 Two ways to count savings:
   --mode simulate  (no GPU) page-level prefix match against every earlier
                    prompt of the session, plus the "ideal" figure: every page
-                   seen before counts as reusable, wherever it sits.
+                   seen before counts as reusable, wherever it sits, plus a
+                   "strict" figure: only an earlier prompt's whole page list
+                   at the start counts (closest to what the hybrid model's
+                   cache actually reuses).
   --mode real      send the prompts to vLLM and read cached_tokens
                    (server needs --enable-prompt-tokens-details). Each
                    session+order run gets its own tag at the start of the
@@ -38,17 +51,37 @@ from collections import defaultdict
 from page_retriever import PageRetriever
 from check_questions import answer_text, judge_text, is_yes, NO_THINK
 
-ORDERS = ("score", "chrono", "seen_first")
+ORDERS = ("score", "chrono", "seen_first", "extend")
 PAGE_TOKENS = 1150  # measured on Re:Verse pages (900x1300)
 
 
-def order_pages(hits, order, seen):
-    """hits: [(page, score)] best first. seen: pages already sent, in first-sent order."""
+def fetch(hits, ch_pages, nb=0, block=0):
+    """Widen [(page, score)] hits (best first) with neighbours or whole blocks.
+    Returns [(page, rank)]: added pages get the rank of the hit that pulled them in."""
+    if not (nb or block):
+        return hits
+    pos = {p: i for i, p in enumerate(ch_pages)}
+    out = {}
+    for rank, (h, _) in enumerate(hits):
+        i = pos[h]
+        lo, hi = ((i // block) * block, (i // block + 1) * block) if block else (i - nb, i + nb + 1)
+        for p in [h] + ch_pages[max(0, lo):hi]:
+            out.setdefault(p, -rank)
+    return sorted(out.items(), key=lambda x: (-x[1], x[0]))
+
+
+def order_pages(hits, order, seen, earlier=()):
+    """hits: [(page, score)] best first. seen: pages already sent, in first-sent order.
+    earlier: page lists of earlier prompts in this session (for "extend")."""
     pages = [p for p, _ in hits]
     if order == "score":
         return pages
     if order == "chrono":
         return sorted(pages)
+    if order == "extend":
+        fits = [e for e in earlier if set(e) <= set(pages)]
+        base = max(fits, key=len) if fits else []
+        return list(base) + sorted(p for p in pages if p not in base)
     old = [p for p in seen if p in pages]
     return old + [p for p in pages if p not in old]
 
@@ -58,15 +91,16 @@ def query_text(q):
     return q if isinstance(q, str) else q["question"]
 
 
-def build_session_prompts(retriever, session, k, order):
+def build_session_prompts(retriever, session, k, order, nb=0, block=0):
     """-> list of (question, [pages in prompt order])."""
     seen, out = [], []
+    ch_pages = [p["page"] for p in retriever.pages if p["chapter"] == session.get("chapter")]
     if order == "chapter":
-        pages = [p["page"] for p in retriever.pages if p["chapter"] == session["chapter"]]
-        return [(q, pages) for q in session["questions"]]
+        return [(q, ch_pages) for q in session["questions"]]
     for q in session["questions"]:
         hits = retriever.search(query_text(q), k=k, chapter=session.get("chapter"))
-        pages = order_pages(hits, order, seen)
+        hits = fetch(hits, ch_pages, nb, block)
+        pages = order_pages(hits, order, seen, [p for _, p in out])
         out.append((q, pages))
         seen += [p for p in pages if p not in seen]
     return out
@@ -76,7 +110,7 @@ def simulate(prompts):
     """Page-level counts for one session. Prefix reuse = longest run of leading
     pages identical to the start of any earlier prompt."""
     earlier, seen = [], set()
-    sent = prefix = ideal = 0
+    sent = prefix = ideal = strict = 0
     for _, pages in prompts:
         best = 0
         for e in earlier:
@@ -87,9 +121,10 @@ def simulate(prompts):
         sent += len(pages)
         prefix += best
         ideal += sum(p in seen for p in pages)
+        strict += max([len(e) for e in earlier if pages[:len(e)] == e] or [0])
         earlier.append(pages)
         seen.update(pages)
-    return {"pages_sent": sent, "prefix_reused": prefix, "seen_before": ideal}
+    return {"pages_sent": sent, "prefix_reused": prefix, "seen_before": ideal, "strict_reused": strict}
 
 
 def run_real(prompts, files, client, model, tag):
@@ -150,6 +185,8 @@ def main():
     ap.add_argument("--questions", help="checked questions jsonl (use instead of --sessions)")
     ap.add_argument("--per-session", type=int, default=10)
     ap.add_argument("--k", type=int, default=4)
+    ap.add_argument("--nb", type=int, default=0, help="also fetch W pages each side of a hit")
+    ap.add_argument("--block", type=int, default=0, help="fetch fixed groups of B pages")
     ap.add_argument("--mode", choices=("simulate", "real"), default="simulate")
     ap.add_argument("--orders", default=",".join(ORDERS))
     ap.add_argument("--no-labels", action="store_true", help="search captions only")
@@ -173,7 +210,7 @@ def main():
 
     for si, s in enumerate(sessions):
         for order in orders:
-            prompts = build_session_prompts(retriever, s, args.k, order)
+            prompts = build_session_prompts(retriever, s, args.k, order, args.nb, args.block)
             sim = simulate(prompts)
             for key, v in sim.items():
                 tot[order][key] += v
@@ -191,18 +228,20 @@ def main():
                         tot[order]["ev_total"] += r["evidence_total"]
                     if out:
                         out.write(json.dumps({"session": si, "chapter": s.get("chapter"), "order": order,
+                                              "k": args.k, "nb": args.nb, "block": args.block,
                                               "turn": i, **r}) + "\n")
                 if out:
                     out.flush()
         print(f"session {si + 1}/{len(sessions)} done", flush=True)
 
-    print(f"\n{len(sessions)} sessions, k={args.k}, "
+    print(f"\n{len(sessions)} sessions, k={args.k}, nb={args.nb}, block={args.block}, "
           f"{sum(len(s['questions']) for s in sessions)} questions per order")
     for order in orders:
         t = tot[order]
         line = (f"{order:>10}: pages sent {int(t['pages_sent'])}, "
                 f"seen before {100 * t['seen_before'] / t['pages_sent']:.0f}% (ideal reuse), "
-                f"prefix-reusable {100 * t['prefix_reused'] / t['pages_sent']:.0f}% (simulated)")
+                f"prefix-reusable {100 * t['prefix_reused'] / t['pages_sent']:.0f}%, "
+                f"strict {100 * t['strict_reused'] / t['pages_sent']:.0f}% (simulated)")
         if args.mode == "real":
             line += (f", vLLM cached {100 * t['cached_tokens'] / t['prompt_tokens']:.0f}% of "
                      f"{int(t['prompt_tokens'])} tokens, total prefill {t['latency_s']:.1f}s")

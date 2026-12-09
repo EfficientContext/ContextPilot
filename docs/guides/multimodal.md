@@ -99,6 +99,52 @@ its prompt longer, and the extra tokens can cost more than the cache saves.
 With a budget the lowest-ranked own frames are dropped instead, so prompt
 length is unchanged. The core itself is never truncated.
 
+## Fixed page groups (online RAG)
+
+Canonical prefixes need the whole batch up front. When questions arrive one at
+a time (a chat over a document), use fixed groups instead. Cut each document
+(a manga chapter, a video) into groups of consecutive pages and fetch every
+group that holds a search hit: two questions about the same scene then fetch
+exactly the same pages. ``PrefixPlanner`` then starts each prompt with the
+longest earlier page list it fully contains, in the same order, so the prompt
+start is identical to one the engine has already cached.
+
+```python
+from contextpilot.multimodal import PrefixPlanner, expand_to_groups, build_multimodal_messages
+
+planner = PrefixPlanner()                     # one per server; remembers sent page lists
+hits = retriever.top_k(question, k=2)          # any retriever
+pages = expand_to_groups(hits, chapter_pages, group_size=6)
+send(build_multimodal_messages(planner.plan(pages, scope=chapter_id), question))
+# or in one call: optimize_multimodal_grouped(hits, chapter_pages, question, scope=chapter_id)
+```
+
+Fetching a hit's neighbours (one page each side) helps accuracy just as much,
+but the page runs still differ by a page or two between questions, so they
+almost never share a prefix. Fixed groups trade a few extra pages for
+identical prefixes. Groups of 4 lost evidence pages on manga; 6 worked best.
+
+### Measured on vLLM 0.34, Qwen3.8-27B-FP8, 1×RTX PRO 5000 (2026-12)
+
+59 multi-page questions over 11 manga chapters (about 1,150 image tokens per
+page), thinking off, prefix caching on. "From cache" is vLLM's cached prompt
+tokens; "wait" is time to the first answer token.
+
+| Setup | Pages per question | From cache | Wait | Right |
+|---|---|---|---|---|
+| Top 4 hits + 1 neighbour each side | 10 | 0 to 5% | 2.56 s | 32 to 34 of 59 |
+| Top 2 hits, groups of 6, chapter by chapter | 9.9 | 38% | about 30% less prefill | 32 of 59 |
+| Same, chapters mixed in one stream | 9.9 | 18% | 2.14 s | 34 of 59 |
+| Same, mixed, CPU KV offloading (28 GB) | 9.9 | 34% | 1.91 s | 29 of 59 |
+| Same, mixed, CPU offloading, 8 requests at once | 9.9 | 34% | 5.36 s (neighbours: 8.20 s) | 33 of 59 |
+
+Accuracy differences are within run-to-run noise (about 3 to 4 questions).
+When questions about many documents interleave, the GPU prefix cache forgets a
+scene before its next question arrives; vLLM's CPU KV offloading
+(``--kv-offloading-backend native --kv-offloading-size <GiB>``) keeps it. The
+offload buffer lives in ``/dev/shm``, so its size is capped by the container's
+shared memory.
+
 ## Engine notes (SGLang)
 
 * SGLang hashes image content into the radix-cache key, so identical frames in

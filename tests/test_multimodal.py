@@ -515,3 +515,133 @@ class TestCanonicalPrefix:
         assert all(len(d) == 4 for d in displayed)
         n = len(cores["v"])
         assert all([b.key for b in d[:n]] == [b.key for b in cores["v"]] for d in displayed)
+
+
+# ── fixed page groups + prefix planner ───────────────────────────────────
+
+from contextpilot.multimodal import (  # noqa: E402
+    PrefixPlanner,
+    expand_to_groups,
+    optimize_multimodal_grouped,
+)
+
+
+def _keys(blocks):
+    return [b.key for b in blocks]
+
+
+class TestPageGroups:
+    def test_hit_pulls_in_its_whole_group(self):
+        f = [_blk(i) for i in range(12)]
+        assert _keys(expand_to_groups([f[2]], f, group_size=6)) == _keys(f[0:6])
+        assert _keys(expand_to_groups([f[7], f[2]], f, group_size=6)) == _keys(f)
+
+    def test_hits_in_one_group_give_one_group(self):
+        f = [_blk(i) for i in range(12)]
+        assert _keys(expand_to_groups([f[5], f[4], f[0]], f, group_size=6)) == _keys(f[0:6])
+
+    def test_last_group_may_be_short(self):
+        f = [_blk(i) for i in range(14)]
+        assert _keys(expand_to_groups([f[13]], f, group_size=6)) == _keys(f[12:14])
+
+    def test_groups_follow_true_order_not_list_order(self):
+        f = [_blk(i) for i in range(8)]
+        shuffled = [f[5], f[0], f[7], f[2], f[1], f[6], f[3], f[4]]
+        assert _keys(expand_to_groups([f[1]], shuffled, group_size=4)) == _keys(f[0:4])
+
+    def test_same_scene_gives_identical_pages(self):
+        f = [_blk(i) for i in range(18)]
+        a = expand_to_groups([f[7], f[9]], f, group_size=6)
+        b = expand_to_groups([f[10]], f, group_size=6)
+        assert _keys(a) == _keys(b) == _keys(f[6:12])
+
+    def test_hit_outside_source_is_kept(self):
+        f = [_blk(i) for i in range(6)]
+        stray = _blk(99)
+        out = expand_to_groups([stray, f[1]], f, group_size=3)
+        assert _keys(out) == _keys(f[0:3]) + [stray.key]
+
+    def test_invalid_group_size(self):
+        with pytest.raises(ValueError):
+            expand_to_groups([_blk(0)], [_blk(0)], group_size=0)
+
+
+class TestPrefixPlanner:
+    def test_first_request_is_chronological(self):
+        f = [_blk(i) for i in range(6)]
+        assert _keys(PrefixPlanner().plan([f[4], f[1], f[2]])) == _keys([f[1], f[2], f[4]])
+
+    def test_superset_starts_with_earlier_prompt_exactly(self):
+        f = [_blk(i) for i in range(12)]
+        p = PrefixPlanner()
+        first = p.plan(f[6:12])
+        second = p.plan(f[0:12])
+        assert _keys(second[:6]) == _keys(first)
+        assert _keys(second[6:]) == _keys(f[0:6])
+
+    def test_picks_longest_fitting_earlier_prompt(self):
+        f = [_blk(i) for i in range(12)]
+        p = PrefixPlanner()
+        p.plan(f[0:3])
+        p.plan(f[6:12])
+        out = p.plan(f[0:3] + f[6:12])
+        assert _keys(out[:6]) == _keys(f[6:12])
+
+    def test_no_fit_falls_back_to_chronological(self):
+        f = [_blk(i) for i in range(8)]
+        p = PrefixPlanner()
+        p.plan(f[0:4])
+        assert _keys(p.plan([f[3], f[5], f[4]])) == _keys([f[3], f[4], f[5]])
+
+    def test_repeat_request_gives_same_order(self):
+        f = [_blk(i) for i in range(8)]
+        p = PrefixPlanner()
+        p.plan(f[4:8])
+        a = p.plan(f[0:8])
+        b = p.plan(list(reversed(f[0:8])))
+        assert _keys(a) == _keys(b)
+
+    def test_scopes_are_separate(self):
+        f = [_blk(i) for i in range(8)]
+        p = PrefixPlanner()
+        p.plan(f[4:8], scope="chapter-1")
+        assert _keys(p.plan(f[0:8], scope="chapter-2")) == _keys(f)
+
+    def test_history_is_bounded(self):
+        f = [_blk(i) for i in range(10)]
+        p = PrefixPlanner(max_history=2)
+        p.plan(f[8:10])
+        p.plan(f[0:2])
+        p.plan(f[2:4])                       # evicts f[8:10]
+        assert _keys(p.plan(f[8:10] + [f[5]])) == _keys([f[5], f[8], f[9]])
+
+    def test_duplicates_collapsed(self):
+        f = [_blk(i) for i in range(3)]
+        assert _keys(PrefixPlanner().plan([f[1], f[1], f[0]])) == _keys([f[0], f[1]])
+
+    def test_reset(self):
+        f = [_blk(i) for i in range(6)]
+        p = PrefixPlanner()
+        p.plan(f[3:6])
+        p.reset()
+        assert _keys(p.plan(f[0:6])) == _keys(f)
+
+    def test_invalid_history(self):
+        with pytest.raises(ValueError):
+            PrefixPlanner(max_history=0)
+
+
+class TestOptimizeGrouped:
+    def test_scene_mates_share_their_image_prefix(self):
+        f = [_blk(i) for i in range(18)]
+        p = PrefixPlanner()
+        m1 = optimize_multimodal_grouped([f[8]], f, "q1?", group_size=6, planner=p)
+        m2 = optimize_multimodal_grouped([f[10], f[1]], f, "q2?", group_size=6, planner=p)
+        img1, img2 = _images(m1), _images(m2)
+        assert img1 == [b.image_url for b in f[6:12]]
+        assert img2[:6] == img1                       # earlier prompt reused as is
+        assert img2[6:] == [b.image_url for b in f[0:6]]
+        # everything before the trailing hint/question text is identical
+        c1, c2 = m1[-1]["content"], m2[-1]["content"]
+        assert c2[: len(c1) - 1] == c1[:-1]
+        assert c1[-1]["text"].endswith("q1?") and c2[-1]["text"].endswith("q2?")

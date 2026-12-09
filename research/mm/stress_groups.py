@@ -11,6 +11,8 @@ of the cache. Three things vary:
                        starting every 3 pages; each hit takes the window it
                        sits most centrally in, so a scene is cut less often.
                        Windows are still fixed, so prompts still repeat.
+               ms1/ms2 the 1 or 2 best groups by model search
+                       (model_search.py; reads data/model_search.jsonl)
   concurrency  1 (one request at a time) or N in flight (users at once; a
                request can arrive before the one it would reuse is done)
 
@@ -33,7 +35,17 @@ from page_retriever import PageRetriever  # noqa: E402
 
 DATA = "/root/mm/data"
 PAGE_TOKENS = 1150
-PICKS = {"nb1": (4, "nb", 1), "g6": (2, "group", 6), "h6": (2, "half", 6)}
+PICKS = {"nb1": (4, "nb", 1), "g6": (2, "group", 6), "h6": (2, "half", 6),
+         "ms1": (1, "model", 6), "ms2": (2, "model", 6)}
+_MODEL_RANK = {}
+
+
+def model_groups(qid, n, data):
+    if not _MODEL_RANK:
+        for l in open(f"{data}/model_search.jsonl"):
+            r = json.loads(l)
+            _MODEL_RANK[r["qid"]] = [tuple(g) for g in r["ranked_groups"]]
+    return _MODEL_RANK[qid][:n]
 
 
 def windows_for(i, kind, size):
@@ -49,9 +61,11 @@ def windows_for(i, kind, size):
     return range(s, s + size)
 
 
-def pick_pages(q, pick, retriever, by_ch, pos):
+def pick_pages(q, pick, retriever, by_ch, pos, data=DATA):
     k, kind, size = PICKS[pick]
     ch = by_ch[q["chapter"]]
+    if kind == "model":
+        return {p for _, gi in model_groups(q["qid"], k, data) for p in ch[gi * size:(gi + 1) * size]}
     out = set()
     for h, _ in retriever.search(q["question"], k=k, chapter=q["chapter"]):
         out.add(h)
@@ -65,11 +79,11 @@ def extend_order(pages, earlier):
     return list(base) + sorted(p for p in pages if p not in base)
 
 
-def build(qs, pick, retriever, by_ch, pos):
+def build(qs, pick, retriever, by_ch, pos, data=DATA):
     """-> list of (question, ordered pages); earlier prompts of any chapter count."""
     earlier, out = [], []
     for q in qs:
-        pages = extend_order(pick_pages(q, pick, retriever, by_ch, pos), earlier)
+        pages = extend_order(pick_pages(q, pick, retriever, by_ch, pos, data), earlier)
         earlier.append(pages)
         out.append((q, pages))
     return out
@@ -190,11 +204,11 @@ def main():
         print(f"{'pick':<6}{'stream':<10}{'pages/q':>8}{'unlimited':>11}{'LRU ' + str(args.cache_tokens // 1000) + 'k':>10}")
         for pick in PICKS:
             for name, stream in (("chapters", by_chapter), ("mixed", qs)):
-                sent, free, lru = simulate(build(stream, pick, retriever, by_ch, pos), args.cache_tokens)
+                sent, free, lru = simulate(build(stream, pick, retriever, by_ch, pos, args.data), args.cache_tokens)
                 print(f"{pick:<6}{name:<10}{sent / len(stream):>8.1f}{100 * free / sent:>10.0f}%{100 * lru / sent:>9.0f}%")
         return
     args.out = args.out or f"{args.data}/stress_{args.pick}_c{args.concurrency}.jsonl"
-    asyncio.run(run(build(qs, args.pick, retriever, by_ch, pos), files, args))
+    asyncio.run(run(build(qs, args.pick, retriever, by_ch, pos, args.data), files, args))
 
 
 if __name__ == "__main__":

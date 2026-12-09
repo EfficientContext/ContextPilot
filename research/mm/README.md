@@ -24,6 +24,8 @@ region-level reuse (duplicate image tokens inside and across pages).
 | `page-groups-2026-12-08.md` | Fetching fixed groups of pages so prompts repeat and the cache reuses them | Top 2, groups of 6: 38% of tokens from cache (neighbours: 5%), 30% less prefill, 32 vs 34 right |
 | `stress-groups-2026-12-08.md` | Page groups with chapters mixed and 8 requests at once | Reuse drops to 18% (mixed) and 11% (8 at once); still 13 to 16% less waiting, same accuracy; limit is cache size |
 | `cpu-cache-2026-12-09.md` | Same stress test with a 28 GB vLLM CPU cache | Reuse back to 34% (mixed and 8 at once); 25 to 35% less waiting than neighbours |
+| `group-search-2026-12-09.md` | Scoring whole 6-page groups instead of single pages (free check) | No real gain (at most 2 questions); captions lack the question's words |
+| `model-search-2026-12-09.md` | The model picks pages from the chapter's captions (text only), mapped to groups | All evidence found 40 vs 29 (1 group), 54 vs 45 (2); 2 groups: 39 of 59 right, best yet; 1 group: same accuracy with 6 pages and faster |
 
 ## Scripts
 
@@ -39,6 +41,8 @@ region-level reuse (duplicate image tokens inside and across pages).
 | `distraction.py` | Evidence pages plus unneeded pages of four kinds |
 | `neighbours.py` | Search hits plus their neighbouring pages, vs more hits |
 | `stress_groups.py` | Page groups under a mixed-chapter stream and concurrency (simulation and real) |
+| `group_search.py` | Group-level search, recall check without the GPU |
+| `model_search.py` | Model-based page search over captions, recall and timing |
 
 The scripts expect the box layout (`/root/mm/data`, vLLM on `localhost:8000`,
 the vLLM venv at `/root/vllm`).

@@ -23,6 +23,7 @@ region-level reuse (duplicate image tokens inside and across pages).
 | `neighbours-2026-12-07.md` | RAG that also fetches the pages next to each hit | Top 4 plus neighbours: 34 of 59 right (top 4: 19, top 12: 28, whole chapter: 31) |
 | `page-groups-2026-12-08.md` | Fetching fixed groups of pages so prompts repeat and the cache reuses them | Top 2, groups of 6: 38% of tokens from cache (neighbours: 5%), 30% less prefill, 32 vs 34 right |
 | `stress-groups-2026-12-08.md` | Page groups with chapters mixed and 8 requests at once | Reuse drops to 18% (mixed) and 11% (8 at once); still 13 to 16% less waiting, same accuracy; limit is cache size |
+| `cpu-cache-2026-12-09.md` | Same stress test with a 28 GB vLLM CPU cache | Reuse back to 34% (mixed and 8 at once); 25 to 35% less waiting than neighbours |
 
 ## Scripts
 

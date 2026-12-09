@@ -22,6 +22,7 @@ region-level reuse (duplicate image tokens inside and across pages).
 | `distraction-2026-11-29.md` | Accuracy with N unneeded pages, by kind | 2 extra pages already cost 4 to 12 of about 51; neighbouring pages are nearly free |
 | `neighbours-2026-12-07.md` | RAG that also fetches the pages next to each hit | Top 4 plus neighbours: 34 of 59 right (top 4: 19, top 12: 28, whole chapter: 31) |
 | `page-groups-2026-12-08.md` | Fetching fixed groups of pages so prompts repeat and the cache reuses them | Top 2, groups of 6: 38% of tokens from cache (neighbours: 5%), 30% less prefill, 32 vs 34 right |
+| `stress-groups-2026-12-08.md` | Page groups with chapters mixed and 8 requests at once | Reuse drops to 18% (mixed) and 11% (8 at once); still 13 to 16% less waiting, same accuracy; limit is cache size |
 
 ## Scripts
 
@@ -36,6 +37,7 @@ region-level reuse (duplicate image tokens inside and across pages).
 | `repair_pages.py` | CacheBlend-style repair: swap isolated K/V back in for all but a share of each page's tokens |
 | `distraction.py` | Evidence pages plus unneeded pages of four kinds |
 | `neighbours.py` | Search hits plus their neighbouring pages, vs more hits |
+| `stress_groups.py` | Page groups under a mixed-chapter stream and concurrency (simulation and real) |
 
 The scripts expect the box layout (`/root/mm/data`, vLLM on `localhost:8000`,
 the vLLM venv at `/root/vllm`).

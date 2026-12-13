@@ -17,10 +17,10 @@ Public API:
   set of frames to the front of every prompt so all requests of that video
   share one identical prefix boundary (required for KV reuse on hybrid
   linear-attention models).
-* :func:`expand_to_groups` / :class:`PrefixPlanner` /
-  :func:`optimize_multimodal_grouped`: fetch fixed groups of consecutive
-  pages and start each prompt with an earlier prompt's exact pages, so
-  per-question retrieval still produces reusable prefixes.
+* :func:`expand_to_groups`: fetch fixed groups of consecutive pages around
+  each retrieved page, so per-question retrieval still produces reusable
+  prefixes. Usually used through the ``source=`` option of
+  :func:`optimize_multimodal` / :func:`reorder_blocks`.
 """
 
 from .blocks import ImageBlock, frame_label, video_frames_to_blocks
@@ -46,11 +46,7 @@ from .canonical import (
     plan_canonical_batch,
     select_core,
 )
-from .groups import (
-    PrefixPlanner,
-    expand_to_groups,
-    optimize_multimodal_grouped,
-)
+from .groups import expand_to_groups
 from .intercept import (
     ImageExtraction,
     extract_image_blocks,
@@ -74,8 +70,6 @@ __all__ = [
     "plan_canonical_batch",
     "group_execution_order",
     "expand_to_groups",
-    "PrefixPlanner",
-    "optimize_multimodal_grouped",
     "ImageExtraction",
     "extract_image_blocks",
     "reconstruct_image_blocks",

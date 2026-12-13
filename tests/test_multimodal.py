@@ -517,13 +517,9 @@ class TestCanonicalPrefix:
         assert all([b.key for b in d[:n]] == [b.key for b in cores["v"]] for d in displayed)
 
 
-# ── fixed page groups + prefix planner ───────────────────────────────────
+# ── fixed page groups ─────────────────────────────────────────────────────
 
-from contextpilot.multimodal import (  # noqa: E402
-    PrefixPlanner,
-    expand_to_groups,
-    optimize_multimodal_grouped,
-)
+from contextpilot.multimodal import expand_to_groups  # noqa: E402
 
 
 def _keys(blocks):
@@ -566,82 +562,56 @@ class TestPageGroups:
             expand_to_groups([_blk(0)], [_blk(0)], group_size=0)
 
 
-class TestPrefixPlanner:
-    def test_first_request_is_chronological(self):
-        f = [_blk(i) for i in range(6)]
-        assert _keys(PrefixPlanner().plan([f[4], f[1], f[2]])) == _keys([f[1], f[2], f[4]])
-
-    def test_superset_starts_with_earlier_prompt_exactly(self):
+class TestGroupsThroughReorderAPI:
+    def test_reorder_blocks_expands_to_groups(self):
         f = [_blk(i) for i in range(12)]
-        p = PrefixPlanner()
-        first = p.plan(f[6:12])
-        second = p.plan(f[0:12])
-        assert _keys(second[:6]) == _keys(first)
-        assert _keys(second[6:]) == _keys(f[0:6])
+        pilot = ContextPilot(use_gpu=False)
+        out = reorder_blocks([f[8]], pilot=pilot, source=f, group_size=6)
+        assert sorted(_keys(out)) == sorted(_keys(f[6:12]))
 
-    def test_picks_longest_fitting_earlier_prompt(self):
+    def test_without_source_nothing_is_added(self):
         f = [_blk(i) for i in range(12)]
-        p = PrefixPlanner()
-        p.plan(f[0:3])
-        p.plan(f[6:12])
-        out = p.plan(f[0:3] + f[6:12])
-        assert _keys(out[:6]) == _keys(f[6:12])
+        pilot = ContextPilot(use_gpu=False)
+        out = reorder_blocks([f[8], f[1]], pilot=pilot)
+        assert sorted(_keys(out)) == sorted(_keys([f[1], f[8]]))
 
-    def test_no_fit_falls_back_to_chronological(self):
-        f = [_blk(i) for i in range(8)]
-        p = PrefixPlanner()
-        p.plan(f[0:4])
-        assert _keys(p.plan([f[3], f[5], f[4]])) == _keys([f[3], f[4], f[5]])
-
-    def test_repeat_request_gives_same_order(self):
-        f = [_blk(i) for i in range(8)]
-        p = PrefixPlanner()
-        p.plan(f[4:8])
-        a = p.plan(f[0:8])
-        b = p.plan(list(reversed(f[0:8])))
-        assert _keys(a) == _keys(b)
-
-    def test_scopes_are_separate(self):
-        f = [_blk(i) for i in range(8)]
-        p = PrefixPlanner()
-        p.plan(f[4:8], scope="chapter-1")
-        assert _keys(p.plan(f[0:8], scope="chapter-2")) == _keys(f)
-
-    def test_history_is_bounded(self):
-        f = [_blk(i) for i in range(10)]
-        p = PrefixPlanner(max_history=2)
-        p.plan(f[8:10])
-        p.plan(f[0:2])
-        p.plan(f[2:4])                       # evicts f[8:10]
-        assert _keys(p.plan(f[8:10] + [f[5]])) == _keys([f[5], f[8], f[9]])
-
-    def test_duplicates_collapsed(self):
-        f = [_blk(i) for i in range(3)]
-        assert _keys(PrefixPlanner().plan([f[1], f[1], f[0]])) == _keys([f[0], f[1]])
-
-    def test_reset(self):
-        f = [_blk(i) for i in range(6)]
-        p = PrefixPlanner()
-        p.plan(f[3:6])
-        p.reset()
-        assert _keys(p.plan(f[0:6])) == _keys(f)
-
-    def test_invalid_history(self):
-        with pytest.raises(ValueError):
-            PrefixPlanner(max_history=0)
-
-
-class TestOptimizeGrouped:
     def test_scene_mates_share_their_image_prefix(self):
         f = [_blk(i) for i in range(18)]
-        p = PrefixPlanner()
-        m1 = optimize_multimodal_grouped([f[8]], f, "q1?", group_size=6, planner=p)
-        m2 = optimize_multimodal_grouped([f[10], f[1]], f, "q2?", group_size=6, planner=p)
+        pilot = ContextPilot(use_gpu=False)
+        m1 = optimize_multimodal([f[8]], "q1?", pilot=pilot, source=f, group_size=6)
+        m2 = optimize_multimodal([f[10], f[1]], "q2?", pilot=pilot, source=f, group_size=6)
         img1, img2 = _images(m1), _images(m2)
-        assert img1 == [b.image_url for b in f[6:12]]
+        assert sorted(img1) == sorted(b.image_url for b in f[6:12])
         assert img2[:6] == img1                       # earlier prompt reused as is
-        assert img2[6:] == [b.image_url for b in f[0:6]]
-        # everything before the trailing hint/question text is identical
-        c1, c2 = m1[-1]["content"], m2[-1]["content"]
-        assert c2[: len(c1) - 1] == c1[:-1]
-        assert c1[-1]["text"].endswith("q1?") and c2[-1]["text"].endswith("q2?")
+        assert sorted(img2[6:]) == sorted(b.image_url for b in f[0:6])
+
+    def test_no_reorder_gives_groups_in_true_order(self):
+        f = [_blk(i) for i in range(12)]
+        m = optimize_multimodal([f[9], f[2]], "q?", reorder=False, source=f, group_size=6)
+        assert _images(m) == [b.image_url for b in f]
+
+    def test_batch_sources_per_request(self):
+        a = [_blk(i) for i in range(6)]
+        b = [_blk(100 + i) for i in range(6)]
+        pilot = ContextPilot(use_gpu=False)
+        batch, order = reorder_blocks_batch(
+            [[a[1]], [b[4]], [b[0]]], pilot=pilot, sources=[a, b, None], group_size=3
+        )
+        by_req = {o: _keys(r) for o, r in zip(order, batch)}
+        assert sorted(by_req[0]) == sorted(_keys(a[0:3]))
+        assert sorted(by_req[1]) == sorted(_keys(b[3:6]))
+        assert by_req[2] == [b[0].key]
+
+    def test_optimize_batch_passes_sources(self):
+        a = [_blk(i) for i in range(6)]
+        pilot = ContextPilot(use_gpu=False)
+        msgs, order = optimize_multimodal_batch(
+            [[a[0]], [a[5]]], ["q0?", "q1?"], pilot=pilot, sources=[a, a], group_size=3
+        )
+        imgs = {o: sorted(_images(m)) for o, m in zip(order, msgs)}
+        assert imgs[0] == sorted(x.image_url for x in a[0:3])
+        assert imgs[1] == sorted(x.image_url for x in a[3:6])
+
+    def test_batch_sources_length_mismatch(self):
+        with pytest.raises(ValueError):
+            reorder_blocks_batch([[_blk(0)]], sources=[None, None])

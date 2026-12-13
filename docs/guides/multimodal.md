@@ -105,19 +105,25 @@ Canonical prefixes need the whole batch up front. When questions arrive one at
 a time (a chat over a document), use fixed groups instead. Cut each document
 (a manga chapter, a video) into groups of consecutive pages and fetch every
 group that holds a search hit: two questions about the same scene then fetch
-exactly the same pages. ``PrefixPlanner`` then starts each prompt with the
-longest earlier page list it fully contains, in the same order, so the prompt
-start is identical to one the engine has already cached.
+exactly the same pages. The usual live-index reorder then puts pages it has
+already seen first, so the prompt start matches one the engine has cached.
+
+Pass the whole document as ``source=``:
 
 ```python
-from contextpilot.multimodal import PrefixPlanner, expand_to_groups, build_multimodal_messages
+from contextpilot.multimodal import optimize_multimodal
 
-planner = PrefixPlanner()                     # one per server; remembers sent page lists
 hits = retriever.top_k(question, k=2)          # any retriever
-pages = expand_to_groups(hits, chapter_pages, group_size=6)
-send(build_multimodal_messages(planner.plan(pages, scope=chapter_id), question))
-# or in one call: optimize_multimodal_grouped(hits, chapter_pages, question, scope=chapter_id)
+send(optimize_multimodal(hits, question, source=chapter_pages, group_size=6))
 ```
+
+``reorder_blocks`` takes the same two options, and the batch versions take
+``sources=`` (one document per request, or ``None``). ``expand_to_groups``
+does just the grouping step if you build prompts yourself.
+
+Grouping has to happen where retrieval runs. The intercept proxy only sees the
+images inside each request, not the rest of the document, so it cannot add a
+group's missing pages.
 
 Fetching a hit's neighbours (one page each side) helps accuracy just as much,
 but the page runs still differ by a page or two between questions, so they

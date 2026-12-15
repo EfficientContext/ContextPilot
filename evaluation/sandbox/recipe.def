@@ -1,0 +1,42 @@
+Bootstrap: docker
+From: python:3.10-slim
+
+%post
+    # 1. Pin the container's temporary directory
+    export TMPDIR=/disk/scratch/s2206068/tmp
+    export PIP_CACHE_DIR=/disk/scratch/s2206068/pip_cache
+    
+    apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        wget \
+        && rm -rf /var/lib/apt/lists/*
+
+    useradd -m -s /bin/bash evaluser
+
+    # 2. Core fix:
+    # Install the heavy dependencies (torch and transformers) separately first,
+    # since they ship as prebuilt binary wheels and do not need to be compiled.
+    pip install --no-cache-dir torch transformers
+    
+    # 3. Final fix:
+    # Fetch and install the evaluation requirements
+    wget https://raw.githubusercontent.com/bigcode-project/bigcodebench/main/Requirements/requirements-eval.txt
+    
+    # Install requirements-eval normally (allows build isolation for scikit-image)
+    pip install --no-cache-dir -r requirements-eval.txt
+    
+    # Install bigcodebench with --no-build-isolation.
+    # This forces pip to inherit the existing global environment variables
+    # instead of spawning a sub-venv that would drop them.
+    pip install --no-cache-dir --no-build-isolation bigcodebench
+    
+    # Force downgrade numpy, pandas, and protobuf to avoid binary incompatibility
+    pip install --no-cache-dir "numpy<1.23.0" "pandas<2.1.0" "protobuf<3.20"
+
+    mkdir -p /app/results && chown -R evaluser:evaluser /app
+
+%environment
+    export LC_ALL=C
+
+%runscript
+    exec /bin/bash

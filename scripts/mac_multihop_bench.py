@@ -10,7 +10,7 @@ Full pipeline:
         -e "discovery.type=single-node" \\
         -e "xpack.security.enabled=false" \\
         -e "xpack.security.http.ssl.enabled=false" \\
-        docker.elastic.co/elasticsearch/elasticsearch:8.18.2
+        docker.elastic.co/elasticsearch/elasticsearch:9.5.8
 
     python examples/construct_rag_data/multihopRAG_bm25.py \\
         --corpus_path mulhoprag_corpus.jsonl \\

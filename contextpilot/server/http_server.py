@@ -79,6 +79,7 @@ _index: Optional[ContextPilot] = None
 _max_tokens: Optional[int] = None
 _infer_api_url: Optional[str] = None
 _aiohttp_session: Optional[aiohttp.ClientSession] = None
+_total_prompt_cache_hit_tokens = 0
 _tokenizer = None  # AutoTokenizer instance for chat template
 _model_name: Optional[str] = None  # Model name for tokenizer
 _stateless_mode: bool = (
@@ -341,10 +342,24 @@ class DeduplicateRequest(BaseModel):
 
 
 # FastAPI app
+def _record_cache_hits(result):
+    global _total_prompt_cache_hit_tokens
+    usage = result.get("usage") if isinstance(result, dict) else None
+    if not isinstance(usage, dict):
+        return
+    hits = usage.get("prompt_cache_hit_tokens")
+    details = usage.get("prompt_tokens_details")
+    if hits is None and isinstance(details, dict):
+        hits = details.get("cached_tokens")
+    if isinstance(hits, int):
+        _total_prompt_cache_hit_tokens += hits
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager for startup/shutdown."""
-    global _aiohttp_session
+    global _aiohttp_session, _total_prompt_cache_hit_tokens
+    _total_prompt_cache_hit_tokens = 0
 
     # Initialize config from environment variables
     _init_config()
@@ -359,6 +374,7 @@ async def lifespan(app: FastAPI):
     yield
     if _aiohttp_session:
         await _aiohttp_session.close()
+    logger.info("Total Prompt Cache Hit Tokens: %d", _total_prompt_cache_hit_tokens)
     logger.info("ContextPilot Index Server shutting down...")
 
 
@@ -1156,6 +1172,8 @@ async def proxy_completions(request: Request):
 
         async with session.post(api_url, json=body) as response:
             result = await response.json()
+            if response.status == 200:
+                _record_cache_hits(result)
 
             # Token tracking is handled by the inference engine via CONTEXTPILOT_INDEX_URL
             # The engine calls /evict after its internal cache eviction
@@ -1950,6 +1968,8 @@ async def _intercept_and_forward(request: Request, api_format: str):
                 _saved = chars_before_slim - chars_after_slim
                 _log_ttft(_ttft_ms, total_slimmed, _saved)
                 result = await resp.json()
+                if resp.status == 200:
+                    _record_cache_hits(result)
 
                 # ── Cloud mode: track cache metrics from response ──
                 if (
@@ -2174,6 +2194,8 @@ async def proxy_engine(path: str, request: Request):
                 )
             result = await response.json()
             response.close()
+            if response.status == 200:
+                _record_cache_hits(result)
             return JSONResponse(content=result, status_code=response.status)
 
     except aiohttp.ClientError as e:

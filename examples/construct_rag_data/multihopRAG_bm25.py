@@ -17,7 +17,10 @@ docker run -d \
   -e "xpack.security.http.ssl.enabled=false" \
   -e "xpack.security.transport.ssl.enabled=false" \
   -e "ES_JAVA_OPTS=-Xms100g -Xmx100g" \
-  docker.elastic.co/elasticsearch/elasticsearch:8.18.2
+  docker.elastic.co/elasticsearch/elasticsearch:9.5.8
+
+For an existing Elasticsearch 8 cluster, install the matching client with
+`pip install -e . 'elasticsearch>=8.18.1,<9'`.
 '''
 
 parser = argparse.ArgumentParser(description="Process queries and build index")

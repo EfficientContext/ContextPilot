@@ -1169,7 +1169,7 @@ class ContextPilot(ContextIndex):
         
         Algorithm:
         1. Start at root's children
-        2. At each level, find the best matching child (overlap > 0, min distance)
+        2. Prefer children with a matching prefix, then minimize distance
         3. If best child's docs[0] is in the query (has_prefix):
            → descend into that child's children and repeat
         4. If best child has overlap but docs[0] NOT in query (no prefix):
@@ -1214,21 +1214,21 @@ class ContextPilot(ContextIndex):
             
             # Find best matching child with overlap > 0
             best_j = -1
-            best_distance = float('inf')
+            best_rank = (True, float('inf'))
             best_overlap = 0
             
             for j, (child_id, docs) in enumerate(zip(child_ids, child_docs_list)):
                 overlap = len(context_set & set(docs))
                 if overlap == 0:
                     continue
-                dist = distances[0, j]
-                if dist < best_distance:
-                    best_distance = dist
+                rank = (docs[0] not in context_set, distances[0, j])
+                if rank < best_rank:
+                    best_rank = rank
                     best_overlap = overlap
                     best_j = j
             
-            if best_j < 0:
-                # No child has overlap at this level
+            if best_j < 0 or (current_id != self.root_id and best_rank[0]):
+                # Keep the matched parent if no child can extend the prefix.
                 if current_id != self.root_id:
                     # We descended here because this node had prefix match.
                     # Return it as the match — insert as child of this node.
@@ -1263,10 +1263,10 @@ class ContextPilot(ContextIndex):
         Batch search using hierarchical top-down traversal.
         
         For each context, traverses the tree from root downward:
-        - At each level, finds the best matching child (overlap > 0, min distance)
+        - Prefer prefix matches and use distance to rank matches of the same kind
         - If the child's first doc is in the query (has_prefix=True), descends deeper
-        - If overlap exists but first doc is NOT in query, stops (sibling match)
-        - If no overlap at a level, returns no match
+        - Keep a matched ancestor when no child extends the prefix
+        - At the root, fall back to sibling overlap or return no match
         
         Args:
             contexts: List of query contexts

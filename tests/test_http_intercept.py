@@ -361,6 +361,15 @@ class TestStreaming:
 # ============================================================================
 
 
+def test_cache_hit_telemetry(client, mock_session, monkeypatch):
+    monkeypatch.setattr(http_mod, "_total_prompt_cache_hit_tokens", 0)
+    for usage in ({"prompt_cache_hit_tokens": 5}, {"prompt_tokens_details": {"cached_tokens": 7}}, None):
+        mock_session._response = FakeResponse({"usage": usage})
+        result = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hello"}]})
+        assert result.status_code == 200
+    assert http_mod._total_prompt_cache_hit_tokens == 12
+
+
 class TestCatchAllProxy:
     def test_other_v1_paths_still_proxied(self, client, mock_session):
         """Other /v1/* paths still go to the catch-all proxy."""

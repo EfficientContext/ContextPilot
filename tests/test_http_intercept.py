@@ -362,6 +362,51 @@ class TestStreaming:
 
 
 class TestCatchAllProxy:
+    @pytest.mark.parametrize('path,provider', [('responses', 'openai'), ('messages/count_tokens', 'anthropic')])
+    def test_coding_agent_api_requests(self, client, mock_session, monkeypatch, path, provider):
+        monkeypatch.setattr(http_mod, '_cloud_mode', True)
+        monkeypatch.setattr(http_mod, '_cloud_adapter', http_mod.get_cloud_adapter(provider))
+        monkeypatch.setattr(http_mod, '_cloud_api_key', None)
+        stream = provider == 'openai'
+        if stream:
+            body = {'model': 'test', 'stream': True, 'input': 'hello'}
+            headers = {'authorization': 'Bearer test'}
+            response = FakeStreamResponse([b'data: hello\n\n'])
+        else:
+            body = {'model': 'test', 'messages': [{'role': 'user', 'content': 'hello'}]}
+            headers = {'x-api-key': 'test', 'anthropic-beta': 'test-feature'}
+            response = FakeResponse({'input_tokens': 5})
+        response.close = MagicMock()
+        mock_session.post = AsyncMock(return_value=response)
+        result = client.post(f'/v1/{path}?beta=true', json=body, headers=headers)
+        assert result.status_code == 200
+        assert result.content == b'data: hello\n\n' if stream else result.json() == {'input_tokens': 5}
+        args = mock_session.post.await_args
+        assert args.args[0] == f'https://api.{provider}.com/v1/{path}?beta=true'
+        assert args.kwargs['json'] == body
+        assert headers.items() <= args.kwargs['headers'].items()
+        response.close.assert_called_once()
+
+    def test_claude_code_system_change(self, client, mock_session):
+        for suffix in ('A', 'B'):
+            body = {'model': 'test', 'system': 'x' * 500 + suffix, 'max_tokens': 10,
+                    'messages': [{'role': 'user', 'content': 'hello'}]}
+            assert client.post('/v1/messages?beta=true', json=body).status_code == 200
+            assert mock_session._last_url.endswith('/v1/messages?beta=true')
+            assert mock_session._last_json['system'] == body['system']
+
+    def test_tool_history_replay_keeps_first_source(self, client, mock_session):
+        docs = '<documents><document>first doc</document><document>second doc</document></documents>'
+        messages = [{'role': 'user', 'content': 'read files'}]
+        for index in ('one', 'two'):
+            messages.append({'role': 'tool', 'tool_call_id': index, 'content': docs})
+        for _ in range(2):
+            assert client.post('/v1/chat/completions', json={'messages': messages}).status_code == 200
+            sent = mock_session._last_json['messages']
+            assert sent[1]['content'] == docs
+            assert 'Refer to the earlier result' in sent[2]['content']
+            messages.append({'role': 'user', 'content': 'again'})
+
     def test_other_v1_paths_still_proxied(self, client, mock_session):
         """Other /v1/* paths still go to the catch-all proxy."""
         mock_session._response = FakeResponse({"models": [{"id": "gpt-4"}]})

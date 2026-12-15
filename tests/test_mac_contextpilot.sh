@@ -117,6 +117,11 @@ log "  Max docs:    $MAX_DOCS  (chars/doc: $MAX_CHARS_PER_DOC)"
 if [[ "$SKIP_DATA_PREP" == false ]]; then
     hr
     log "Step 1 — Starting Elasticsearch"
+    ES_MAJOR=$(python -c 'import elasticsearch; print(elasticsearch.__version__[0])')
+    ES_IMAGE=9.5.8
+    if [[ "$ES_MAJOR" == 8 ]]; then
+        ES_IMAGE=8.18.2
+    fi
 
     # Skip if ES is already reachable on port 9200 (any container or process)
     if curl -sf "http://localhost:9200/_cluster/health" >/dev/null 2>&1; then
@@ -133,10 +138,14 @@ if [[ "$SKIP_DATA_PREP" == false ]]; then
             -e "xpack.security.http.ssl.enabled=false" \
             -e "xpack.security.transport.ssl.enabled=false" \
             -e "ES_JAVA_OPTS=-Xms2g -Xmx2g" \
-            docker.elastic.co/elasticsearch/elasticsearch:8.18.2
+            "docker.elastic.co/elasticsearch/elasticsearch:$ES_IMAGE"
     fi
 
     wait_for_http "http://localhost:9200/_cluster/health" "Elasticsearch" 120
+    SERVER_MAJOR=$(curl -fsS http://localhost:9200/ | python -c 'import json, sys; print(json.load(sys.stdin)["version"]["number"].split(".")[0])')
+    if [[ "$SERVER_MAJOR" != "$ES_MAJOR" ]]; then
+        die "Elasticsearch server $SERVER_MAJOR.x and Python client $ES_MAJOR.x differ. Install a matching client with pip install 'elasticsearch==$SERVER_MAJOR.*'."
+    fi
 
     # ── Step 2: Build BM25 retrieval data ─────────────────────────────────────
     hr

@@ -515,3 +515,103 @@ class TestCanonicalPrefix:
         assert all(len(d) == 4 for d in displayed)
         n = len(cores["v"])
         assert all([b.key for b in d[:n]] == [b.key for b in cores["v"]] for d in displayed)
+
+
+# ── fixed page groups ─────────────────────────────────────────────────────
+
+from contextpilot.multimodal import expand_to_groups  # noqa: E402
+
+
+def _keys(blocks):
+    return [b.key for b in blocks]
+
+
+class TestPageGroups:
+    def test_hit_pulls_in_its_whole_group(self):
+        f = [_blk(i) for i in range(12)]
+        assert _keys(expand_to_groups([f[2]], f, group_size=6)) == _keys(f[0:6])
+        assert _keys(expand_to_groups([f[7], f[2]], f, group_size=6)) == _keys(f)
+
+    def test_hits_in_one_group_give_one_group(self):
+        f = [_blk(i) for i in range(12)]
+        assert _keys(expand_to_groups([f[5], f[4], f[0]], f, group_size=6)) == _keys(f[0:6])
+
+    def test_last_group_may_be_short(self):
+        f = [_blk(i) for i in range(14)]
+        assert _keys(expand_to_groups([f[13]], f, group_size=6)) == _keys(f[12:14])
+
+    def test_groups_follow_true_order_not_list_order(self):
+        f = [_blk(i) for i in range(8)]
+        shuffled = [f[5], f[0], f[7], f[2], f[1], f[6], f[3], f[4]]
+        assert _keys(expand_to_groups([f[1]], shuffled, group_size=4)) == _keys(f[0:4])
+
+    def test_same_scene_gives_identical_pages(self):
+        f = [_blk(i) for i in range(18)]
+        a = expand_to_groups([f[7], f[9]], f, group_size=6)
+        b = expand_to_groups([f[10]], f, group_size=6)
+        assert _keys(a) == _keys(b) == _keys(f[6:12])
+
+    def test_hit_outside_source_is_kept(self):
+        f = [_blk(i) for i in range(6)]
+        stray = _blk(99)
+        out = expand_to_groups([stray, f[1]], f, group_size=3)
+        assert _keys(out) == _keys(f[0:3]) + [stray.key]
+
+    def test_invalid_group_size(self):
+        with pytest.raises(ValueError):
+            expand_to_groups([_blk(0)], [_blk(0)], group_size=0)
+
+
+class TestGroupsThroughReorderAPI:
+    def test_reorder_blocks_expands_to_groups(self):
+        f = [_blk(i) for i in range(12)]
+        pilot = ContextPilot(use_gpu=False)
+        out = reorder_blocks([f[8]], pilot=pilot, source=f, group_size=6)
+        assert sorted(_keys(out)) == sorted(_keys(f[6:12]))
+
+    def test_without_source_nothing_is_added(self):
+        f = [_blk(i) for i in range(12)]
+        pilot = ContextPilot(use_gpu=False)
+        out = reorder_blocks([f[8], f[1]], pilot=pilot)
+        assert sorted(_keys(out)) == sorted(_keys([f[1], f[8]]))
+
+    def test_scene_mates_share_their_image_prefix(self):
+        f = [_blk(i) for i in range(18)]
+        pilot = ContextPilot(use_gpu=False)
+        m1 = optimize_multimodal([f[8]], "q1?", pilot=pilot, source=f, group_size=6)
+        m2 = optimize_multimodal([f[10], f[1]], "q2?", pilot=pilot, source=f, group_size=6)
+        img1, img2 = _images(m1), _images(m2)
+        assert sorted(img1) == sorted(b.image_url for b in f[6:12])
+        assert img2[:6] == img1                       # earlier prompt reused as is
+        assert sorted(img2[6:]) == sorted(b.image_url for b in f[0:6])
+
+    def test_no_reorder_gives_groups_in_true_order(self):
+        f = [_blk(i) for i in range(12)]
+        m = optimize_multimodal([f[9], f[2]], "q?", reorder=False, source=f, group_size=6)
+        assert _images(m) == [b.image_url for b in f]
+
+    def test_batch_sources_per_request(self):
+        a = [_blk(i) for i in range(6)]
+        b = [_blk(100 + i) for i in range(6)]
+        pilot = ContextPilot(use_gpu=False)
+        batch, order = reorder_blocks_batch(
+            [[a[1]], [b[4]], [b[0]]], pilot=pilot, sources=[a, b, None], group_size=3
+        )
+        by_req = {o: _keys(r) for o, r in zip(order, batch)}
+        assert sorted(by_req[0]) == sorted(_keys(a[0:3]))
+        assert sorted(by_req[1]) == sorted(_keys(b[3:6]))
+        assert by_req[2] == [b[0].key]
+
+    def test_optimize_batch_passes_sources(self):
+        a = [_blk(i) for i in range(6)]
+        pilot = ContextPilot(use_gpu=False)
+        msgs, order = optimize_multimodal_batch(
+            [[a[0]], [a[5]]], ["q0?", "q1?"], pilot=pilot, sources=[a, a], group_size=3
+        )
+        imgs = {o: sorted(_images(m)) for o, m in zip(order, msgs)}
+        assert imgs[0] == sorted(x.image_url for x in a[0:3])
+        assert imgs[1] == sorted(x.image_url for x in a[3:6])
+
+    def test_batch_sources_length_mismatch(self):
+        with pytest.raises(ValueError):
+            reorder_blocks_batch([[_blk(0)]], sources=[None, None])

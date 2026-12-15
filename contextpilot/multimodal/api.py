@@ -10,6 +10,9 @@ prefix sharing and return ready-to-send OpenAI chat messages.
     messages = optimize_multimodal(retrieved, question)     # frames reordered
     client.chat.completions.create(model=..., messages=messages)
 
+    # online RAG: fetch whole fixed groups of 6 pages around each hit
+    messages = optimize_multimodal(hits, question, source=chapter_pages)
+
 The Context Index only sees block *keys* (strings); images never enter
 the clustering code.  The same :class:`~contextpilot.ContextPilot`
 instance can therefore index text documents and image blocks together.
@@ -20,6 +23,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .blocks import ImageBlock
+from .groups import expand_to_groups
 from .prompt import (
     DEFAULT_HINT_TEMPLATE,
     DEFAULT_IN_ORDER_TEMPLATE,
@@ -45,13 +49,23 @@ def reorder_blocks(
     *,
     pilot=None,
     conversation_id: Optional[str] = None,
+    source: Optional[Sequence[ImageBlock]] = None,
+    group_size: int = 6,
 ) -> List[ImageBlock]:
     """Reorder one request's blocks for prefix sharing with the live index.
 
     Returns the same blocks in ContextPilot's cache-friendly order.
     Duplicate keys within a request are collapsed to their first
     occurrence (the engine cannot benefit from repeating an image).
+
+    If ``source`` (every page of the document the blocks come from) is
+    given, each block is first replaced by its fixed group of
+    ``group_size`` consecutive pages
+    (:func:`~contextpilot.multimodal.groups.expand_to_groups`), so
+    questions about the same scene send the same pages.
     """
+    if source is not None:
+        blocks = expand_to_groups(blocks, source, group_size=group_size)
     pilot = pilot or _get_pilot()
     by_key: Dict[str, ImageBlock] = {}
     keys: List[str] = []
@@ -69,13 +83,19 @@ def reorder_blocks_batch(
     all_blocks: Sequence[Sequence[ImageBlock]],
     *,
     pilot=None,
+    sources: Optional[Sequence[Optional[Sequence[ImageBlock]]]] = None,
+    group_size: int = 6,
 ) -> Tuple[List[List[ImageBlock]], List[int]]:
     """Globally reorder a batch of requests and schedule their execution.
 
     Returns ``(reordered_batch, original_indices)`` where
     ``reordered_batch[i]`` is the block list for request
     ``all_blocks[original_indices[i]]``.
+
+    ``sources`` gives, per request, the document its blocks come from (or
+    ``None`` to leave that request as is); see :func:`reorder_blocks`.
     """
+    all_blocks = _expand_batch(all_blocks, sources, group_size)
     pilot = pilot or _get_pilot()
     lookup: Dict[str, ImageBlock] = {}
     key_lists: List[List[str]] = []
@@ -90,6 +110,20 @@ def reorder_blocks_batch(
     return [[lookup[k] for k in ctx] for ctx in reordered], list(order)
 
 
+def _expand_batch(all_blocks, sources, group_size):
+    if sources is None:
+        return all_blocks
+    if len(sources) != len(all_blocks):
+        raise ValueError(
+            f"sources ({len(sources)}) and all_blocks ({len(all_blocks)}) "
+            "must have the same length."
+        )
+    return [
+        blocks if src is None else expand_to_groups(blocks, src, group_size=group_size)
+        for blocks, src in zip(all_blocks, sources)
+    ]
+
+
 def optimize_multimodal(
     blocks: Sequence[ImageBlock],
     query: str,
@@ -97,6 +131,8 @@ def optimize_multimodal(
     pilot=None,
     conversation_id: Optional[str] = None,
     reorder: bool = True,
+    source: Optional[Sequence[ImageBlock]] = None,
+    group_size: int = 6,
     order_hint: str = "sentence",
     system_instruction: Optional[str] = DEFAULT_SYSTEM_INSTRUCTION,
     intro: Optional[str] = DEFAULT_INTRO,
@@ -113,6 +149,11 @@ def optimize_multimodal(
             a module-level singleton (shared with :func:`reorder_blocks`).
         conversation_id: Key for multi-turn tracking in the live index.
         reorder: ``False`` sends blocks in *chronological* order (baseline).
+        source: Every page of the document the blocks come from. If given,
+            each block is replaced by its fixed group of ``group_size``
+            consecutive pages before ordering (online RAG; see
+            :func:`~contextpilot.multimodal.groups.expand_to_groups`).
+        group_size: Pages per group when ``source`` is given.
         order_hint: How the true order is communicated
             (``"sentence" | "labels" | "both" | "none"``).
         Remaining arguments are forwarded to
@@ -120,6 +161,8 @@ def optimize_multimodal(
     """
     from .prompt import true_order
 
+    if source is not None:
+        blocks = expand_to_groups(blocks, source, group_size=group_size)
     if reorder:
         displayed = reorder_blocks(blocks, pilot=pilot, conversation_id=conversation_id)
     else:
@@ -141,6 +184,8 @@ def optimize_multimodal_batch(
     all_queries: Sequence[str],
     *,
     pilot=None,
+    sources: Optional[Sequence[Optional[Sequence[ImageBlock]]]] = None,
+    group_size: int = 6,
     order_hint: str = "sentence",
     system_instruction: Optional[str] = DEFAULT_SYSTEM_INSTRUCTION,
     intro: Optional[str] = DEFAULT_INTRO,
@@ -152,14 +197,18 @@ def optimize_multimodal_batch(
 
     Returns ``(messages_batch, original_indices)`` — send
     ``messages_batch[i]`` for query ``all_queries[original_indices[i]]``,
-    in that order, to maximise prefix hits.
+    in that order, to maximise prefix hits. ``sources`` (one document per
+    request, or ``None``) turns on fixed page groups as in
+    :func:`optimize_multimodal`.
     """
     if len(all_blocks) != len(all_queries):
         raise ValueError(
             f"all_blocks ({len(all_blocks)}) and all_queries "
             f"({len(all_queries)}) must have the same length."
         )
-    reordered_batch, order = reorder_blocks_batch(all_blocks, pilot=pilot)
+    reordered_batch, order = reorder_blocks_batch(
+        all_blocks, pilot=pilot, sources=sources, group_size=group_size
+    )
     messages_batch = []
     for displayed, orig_idx in zip(reordered_batch, order):
         messages_batch.append(

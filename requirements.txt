@@ -9,5 +9,5 @@ scipy
 tqdm
 fastapi[all]>=0.162.5
 uvicorn[standard]>=0.54.0
-httpx>=0.28.0
+httpx>=0.29.0
 pytest

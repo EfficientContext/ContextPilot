@@ -17,6 +17,7 @@
 
 ## News
 
+- Experimental [middleware plugins and evaluation scripts](evaluation/README.md) for request ordering, history compression, skill selection and KV cache routing.
 - [2026/09] Supports **multimodal contexts**: reorder retrieved video frames / images for prefix-cache sharing while preserving accuracy — [guide](docs/guides/multimodal.md) | [video RAG](examples/video_rag/)
 - [2026/05] Supports [Hermes Agent](https://github.com/NousResearch/hermes-agent) as a native context engine plugin — [guide](docs/guides/hermes.md)
 - [2026/03] Supports [OpenClaw](https://openclaw.ai) — [guide](docs/guides/openclaw.md) | [benchmark](docs/benchmarks/openclaw.md)

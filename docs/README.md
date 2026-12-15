@@ -13,6 +13,7 @@
 | Guide | Description |
 |-------|-------------|
 | [OpenClaw Integration](guides/openclaw.md) | Proxy setup for OpenClaw agents |
+| [Codex and Claude Code](guides/coding_agents.md) | Responses and Messages API proxy setup |
 | [How It Works](guides/how_it_works.md) | Reorder and deduplication explained |
 | [Cache Synchronization](guides/cache_sync.md) | Self-hosted (eviction callbacks) vs cloud (TTL) |
 | [Offline Usage](guides/offline_usage.md) | Batch processing without server |

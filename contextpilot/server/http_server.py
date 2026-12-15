@@ -116,6 +116,7 @@ class _InterceptConvState:
     # On subsequent turns, old messages are replaced with these cached versions
     # so the inference engine's prefix cache sees identical tokens.
     cached_messages: list = dc_field(default_factory=list)
+    original_hashes: list = dc_field(default_factory=list)
     # Cached system prompt (Anthropic format only) after modification.
     cached_system: Any = None
     # Whether the first tool result (reorder candidate) has been processed.
@@ -1266,11 +1267,11 @@ def _session_fingerprint(body: Dict[str, Any]) -> str:
 
     system = body.get("system")
     if system:
-        parts_to_hash.append(str(system)[:500])
+        parts_to_hash.append(json.dumps(system, sort_keys=True))
 
     for msg in msgs[:5]:
         if isinstance(msg, dict) and msg.get("role") == "system":
-            parts_to_hash.append(str(msg.get("content", ""))[:500])
+            parts_to_hash.append(json.dumps(msg.get("content", ""), sort_keys=True))
         elif isinstance(msg, dict) and msg.get("role") == "user":
             content = msg.get("content", "")
             if isinstance(content, list):
@@ -1386,6 +1387,20 @@ _HOP_BY_HOP = frozenset(
         "content-length",
     )
 )
+
+
+def _agent_headers(request: Request) -> Dict[str, str]:
+    headers = {
+        k: v for k, v in request.headers.items()
+        if k not in _HOP_BY_HOP and not k.startswith("x-contextpilot-")
+    }
+    if _cloud_mode and _cloud_adapter is not None and _cloud_api_key:
+        headers = {k: v for k, v in headers.items() if k in (
+            "anthropic-beta", "openai-beta", "accept", "user-agent"
+        )}
+        for name, value in _cloud_adapter.get_auth_headers(_cloud_api_key).items():
+            headers[name.lower()] = value
+    return headers
 
 
 def _doc_preview(doc: str, max_len: int = 60) -> str:
@@ -1547,7 +1562,7 @@ async def _intercept_and_forward(request: Request, api_format: str):
     for m in _debug_messages:
         h = hashlib.sha256(
             json.dumps(m, sort_keys=True, ensure_ascii=False).encode()
-        ).hexdigest()[:12]
+        ).hexdigest()
         _debug_msg_hashes.append(h)
 
     # Build tool_call_id → function name mapping from assistant messages
@@ -1648,40 +1663,19 @@ async def _intercept_and_forward(request: Request, api_format: str):
             if old_msg_count > 0:
                 msgs = body.get("messages", [])
                 if len(msgs) >= old_msg_count:
-                    prefix_ok = True
-                    mismatch_idx = -1
-                    for _ci in range(old_msg_count):
-                        _cached_h = hashlib.sha256(
-                            json.dumps(
-                                state.cached_messages[_ci],
-                                sort_keys=True,
-                                ensure_ascii=False,
-                            ).encode()
-                        ).hexdigest()[:16]
-                        _current_h = hashlib.sha256(
-                            json.dumps(
-                                msgs[_ci], sort_keys=True, ensure_ascii=False
-                            ).encode()
-                        ).hexdigest()[:16]
-                        if _cached_h != _current_h:
-                            prefix_ok = False
-                            mismatch_idx = _ci
-                            break
-                    if prefix_ok:
+                    if state.original_hashes == _debug_msg_hashes[:old_msg_count]:
                         msgs[:old_msg_count] = copy.deepcopy(state.cached_messages)
+                        handler.restore_system(body, state.cached_system)
                         logger.info(
                             f"Intercept: replaced {old_msg_count} old "
                             f"messages with cached versions for prefix "
                             f"cache consistency"
                         )
                     else:
-                        logger.info(
-                            f"Intercept: prefix mismatch at msg[{mismatch_idx}], "
-                            f"skipping cached message replay "
-                            f"(different session/user)"
-                        )
+                        # Rebuild references from the new branch's visible history.
+                        state = _InterceptConvState(last_message_count=len(msgs), system_processed=True)
+                        _intercept_states[_session_fingerprint(body)] = state
                         old_msg_count = 0
-                handler.restore_system(body, state.cached_system)
 
             multi = handler.extract_all(body, config)
 
@@ -1843,6 +1837,7 @@ async def _intercept_and_forward(request: Request, api_format: str):
 
             # ── Cache the final messages array for next turn ──────────
             state.cached_messages = copy.deepcopy(body.get("messages", []))
+            state.original_hashes = _debug_msg_hashes
             state.cached_system = handler.cache_system(body)
 
         except Exception as e:
@@ -1880,17 +1875,9 @@ async def _intercept_and_forward(request: Request, api_format: str):
     else:
         target_url = f"{infer_api_url}{handler.target_path()}"
 
-    if _cloud_mode and _cloud_adapter is not None and _cloud_api_key:
-        outbound_headers = _cloud_adapter.get_auth_headers(_cloud_api_key)
-    else:
-        outbound_headers = {}
-        for k, v in headers.items():
-            kl = k.lower()
-            if kl.startswith("x-contextpilot-"):
-                continue
-            if kl in _HOP_BY_HOP:
-                continue
-            outbound_headers[k] = v
+    if request.url.query:
+        target_url += "?" + request.url.query
+    outbound_headers = _agent_headers(request)
 
     # Build ContextPilot metadata as a response header (not in body,
     # which would break strict API response parsers like OpenClaw's SDK).
@@ -1944,7 +1931,7 @@ async def _intercept_and_forward(request: Request, api_format: str):
                     fwd_headers = dict(cp_response_headers)
                     for k, v in resp.headers.items():
                         kl = k.lower()
-                        if kl in _HOP_BY_HOP or kl == "content-length":
+                        if kl in _HOP_BY_HOP or kl == "content-encoding":
                             continue
                         fwd_headers[k] = v
                     # Yield (headers_dict, status) as first item for the wrapper
@@ -2077,10 +2064,11 @@ async def proxy_engine(path: str, request: Request):
     try:
         if _cloud_mode and _cloud_adapter is not None:
             target_url = _cloud_adapter.get_api_url(f"/v1/{path}")
-            headers = _cloud_adapter.get_auth_headers(_cloud_api_key or "")
         else:
             target_url = f"{infer_api_url}/v1/{path}"
-            headers = {}
+        if request.url.query:
+            target_url += "?" + request.url.query
+        headers = _agent_headers(request)
 
         if request.method == "GET":
             async with session.get(target_url, headers=headers) as response:
@@ -2089,7 +2077,11 @@ async def proxy_engine(path: str, request: Request):
         else:
             body = await request.json()
 
-            if not _cloud_mode:
+            # Codex and Claude Code validate request fields against strict schemas.
+            agent_path = path in ("responses", "messages/count_tokens") or path.startswith(
+                "responses/"
+            )
+            if not _cloud_mode and not agent_path:
                 request_id = body.pop("request_id", None) or body.get("rid", None)
                 if not request_id:
                     request_id = f"req-{uuid.uuid4().hex[:12]}"
@@ -2100,14 +2092,17 @@ async def proxy_engine(path: str, request: Request):
                     body["rid"] = request_id
                     body["request_id"] = request_id
 
-            body.setdefault("temperature", 0)
-            if _cloud_mode:
-                body.setdefault("top_p", 0)
+            if not agent_path:
+                body.setdefault("temperature", 0)
+                if _cloud_mode:
+                    body.setdefault("top_p", 0)
 
             dedup_result = DedupResult()
             try:
                 system_content = _extract_system_content_for_dedup(body)
-                if path == "responses" or (
+                if path == "messages/count_tokens":
+                    pass  # Count the client's original prompt.
+                elif path == "responses" or (
                     "input" in body and isinstance(body.get("input"), list)
                 ):
                     # Log function_call_output stats before dedup

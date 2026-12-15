@@ -59,6 +59,17 @@ class AnthropicAdapter(CloudProviderAdapter):
         self, body: Dict[str, Any], cached_hashes: Set[str]
     ) -> Dict[str, Any]:
         body = copy.deepcopy(body)
+        # Claude Code can already use all four breakpoints, with its own TTLs.
+        blocks = list(body.get("tools") or [])
+        if isinstance(body.get("system"), list):
+            blocks.extend(body["system"])
+        for message in body.get("messages") or []:
+            if isinstance(message.get("content"), list):
+                blocks.extend(message["content"])
+        if "cache_control" in body or any(
+            isinstance(block, dict) and "cache_control" in block for block in blocks
+        ):
+            return body
         cc = self._cache_control_value
         body = _inject_system_cache_control(body, cc)
         body = _inject_tool_result_cache_control(body, cc)

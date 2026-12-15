@@ -9,6 +9,17 @@ import pytest
 from typing import List, Dict, Optional
 
 
+def test_search_prioritizes_prefix_before_distance():
+    from contextpilot import ContextPilot
+
+    pilot = ContextPilot(use_gpu=False)
+    pilot.build_and_schedule([[1, 2, 3, 4], [5, 6, 7, 8]])
+    queries = [[2, 3, 4, 5], [1, 6, 7, 8], [2, 3, 4, 6], [1, 2, 3, 5], [10]]
+    expected = [(1, 1, True), (0, 1, True), (0, 3, False), (0, 3, True), (-1, 0, False)]
+    assert [result[1:] for result in pilot.search_batch(queries)] == expected
+    assert [pilot.search(q)[1:] for q in queries] == expected
+
+
 class TestLiveIndexInitialization:
     """Test live index initialization."""
 

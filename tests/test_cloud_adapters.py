@@ -61,6 +61,14 @@ class TestAnthropicAdapter:
         assert "anthropic-version" in headers
         assert headers["content-type"] == "application/json"
 
+    def test_preserve_client_breakpoints(self, adapter):
+        body = {
+            "tools": [{"name": "read", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            "system": "client prompt",
+            "messages": [{"role": "user", "content": [{"type": "tool_result", "content": "x" * 2048}]}],
+        }
+        assert adapter.inject_cache_control(body, set()) == body
+
     def test_inject_cache_control_string_system(self, adapter):
         body = {
             "system": "You are a helpful assistant.",

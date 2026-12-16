@@ -3,19 +3,31 @@ updates:
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]
 
   - package-ecosystem: pip
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      python-minor-patch:
+        update-types: [minor, patch]
 
   - package-ecosystem: npm
     directory: "/openclaw-plugin"
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      openclaw-minor-patch:
+        update-types: [minor, patch]
 
   - package-ecosystem: npm
     directory: "/opencode-plugin"
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      opencode-minor-patch:
+        update-types: [minor, patch]

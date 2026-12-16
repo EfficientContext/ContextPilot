@@ -2,9 +2,29 @@ name: Tests
 
 on:
   push:
-    branches: [main, develop, pageindex]
+    branches: [main]
+    # Keep skills/**/SKILL.md in scope for the Python packaging tests.
+    paths-ignore: &non-python
+      - 'docs/**'
+      - '*.md'
+      - '**/*.png'
+      - '**/*.jpg'
+      - '**/*.jpeg'
+      - '**/*.svg'
+      - '**/*.gif'
+      - '**/*.webp'
+      - 'openclaw-plugin/**'
+      - 'opencode-plugin/**'
+      - '.github/workflows/release-plugin.yml'
+      - '.github/dependabot.yml'
   pull_request:
     branches: [main]
+    paths-ignore: *non-python
+  workflow_call:
+
+concurrency:
+  group: cpu-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -19,6 +39,10 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
 
       - name: Install dependencies
         run: |
@@ -30,24 +54,3 @@ jobs:
           # Skip GPU tests as GitHub Actions runners don't have CUDA
           # To run GPU tests locally: pytest tests/ -v -m "gpu"
           python -m pytest tests/ -v --tb=short -m "not slow and not gpu and not integration"
-
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install black isort
-
-      - name: Check formatting
-        run: |
-          black --check contextpilot/ --line-length 100
-          isort --check-only contextpilot/
-        continue-on-error: true

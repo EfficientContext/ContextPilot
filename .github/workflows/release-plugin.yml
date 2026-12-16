@@ -1,39 +1,93 @@
 name: Release Plugin
 
 on:
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: Bump the latest stable plugin version and publish from main
+        required: true
+        default: patch
+        type: choice
+        options: [patch, minor, major]
   push:
     tags:
       - 'plugin-v*'
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
+  bump:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Tag the selected main commit without pushing to the branch
+        id: bump
+        working-directory: openclaw-plugin
+        env:
+          BUMP_TYPE: ${{ inputs.bump_type }}
+        run: |
+          # The release version lives in the tag, so include previous manual bumps.
+          latest=$({
+            node -p "require('./package.json').version"
+            git tag --list 'plugin-v*' | sed -nE 's/^plugin-v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p'
+          } | sort -V | tail -1)
+          npm version "$latest" --no-git-tag-version --allow-same-version --ignore-scripts
+          npm version "$BUMP_TYPE" --no-git-tag-version --ignore-scripts
+          tag="plugin-v$(node -p "require('./package.json').version")"
+          git tag "$tag"
+          git push origin "refs/tags/$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   publish-npm:
     name: Publish OpenClaw Plugin to npm
+    # A tag pushed with GITHUB_TOKEN does not trigger a second workflow run.
+    needs: bump
+    if: ${{ !cancelled() && (github.event_name == 'push' || needs.bump.result == 'success') }}
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: openclaw-plugin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
-      - name: Extract version from tag
-        id: get_version
-        run: echo "VERSION=${GITHUB_REF#refs/tags/plugin-v}" >> $GITHUB_OUTPUT
-
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
-      - name: Sync package version
-        run: npm version ${{ steps.get_version.outputs.VERSION }} --no-git-tag-version
+      - name: Sync package and plugin versions to the tag
+        env:
+          PLUGIN_TAG: ${{ needs.bump.outputs.tag || github.ref_name }}
+        run: |
+          version=${PLUGIN_TAG#plugin-v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+].+)?$ ]]
+          npm version "$version" --no-git-tag-version --allow-same-version --ignore-scripts
+          node -e '
+            const fs = require("node:fs");
+            const manifest = require("./openclaw.plugin.json");
+            manifest.version = require("./package.json").version;
+            fs.writeFileSync("openclaw.plugin.json", JSON.stringify(manifest, null, 2) + "\n");
+          '
 
       - name: Publish to npm with provenance
         run: npm publish --provenance --access public

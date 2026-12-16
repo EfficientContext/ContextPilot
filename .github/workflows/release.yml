@@ -11,23 +11,7 @@ permissions:
 jobs:
   test:
     name: Run Tests Before Release
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-
-      - name: Run tests (excluding GPU and slow tests)
-        run: |
-          pytest tests/ -v --tb=short -m "not slow and not gpu and not integration"
+    uses: ./.github/workflows/test.yml
 
   release:
     name: Create Release

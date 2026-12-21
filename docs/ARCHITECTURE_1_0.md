@@ -30,7 +30,7 @@ contextpilot/v1/
 │   ├── partitioning.py         # ConsistentHashRing, LPTPartitionStrategy, ConsistentHashPartitionStrategy, Registry
 │   └── wire/                   # Provider Wire Adapters (Open/Closed Principle)
 │       ├── __init__.py         # WireCompilerRegistry
-│       ├── openai.py           # OpenAIResponsesCompiler, OpenAIChatCompiler (incl. DeepSeek, no dangling ordinal hints)
+│       ├── openai.py           # OpenAIResponsesCompiler, OpenAIChatCompiler (no dangling hints, anchored_if_reordered)
 │       └── anthropic.py        # AnthropicMessagesCompiler + PrefixTrieBreakpointPlanner
 └── analytics/                  # Bounded-memory streaming observability
     └── stream.py               # Single-pass O(W)-RAM StreamingTraceAnalyzer

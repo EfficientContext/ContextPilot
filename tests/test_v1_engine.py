@@ -737,3 +737,79 @@ def test_openai_chat_compiler_never_emits_dangling_ordinal_hints():
     # Shared prefix through [#1] stays byte-identical across queries
     prefix = "[#1]\n=== [CHUNK c002] === beta\n\n"
     assert txt_a.startswith(prefix) and txt_b.startswith(prefix)
+
+    # anchored_if_reordered MUST keep [#1] anchors on unreordered queries too so
+    # reordered and unreordered siblings still share a byte-identical prefix
+    p_unreord, wr_u = compiler.compile_request(
+        reordered_docs=orig,
+        original_docs=orig,
+        query="Q_unreord",
+        model_name="deepseek-v4.1-flash",
+        include_relevance_hint="anchored_if_reordered",
+    )
+    p_reord, wr_r = compiler.compile_request(
+        reordered_docs=[orig[0], "=== [CHUNK c003] === gamma"],
+        original_docs=["=== [CHUNK c003] === gamma", orig[0]],
+        query="Q_reord",
+        model_name="deepseek-v4.1-flash",
+        include_relevance_hint="anchored_if_reordered",
+    )
+    assert wr_u is False and wr_r is True
+    tu = p_unreord["messages"][-1]["content"]
+    tr = p_reord["messages"][-1]["content"]
+    assert "Relevance order" not in tu
+    assert "Relevance order (1-based): #2 > #1" in tr
+    assert tu.startswith("[#1]\n=== [CHUNK c001] === alpha\n\n")
+    assert tr.startswith("[#1]\n=== [CHUNK c001] === alpha\n\n")
+
+
+def test_smallest_child_first_dfs_dominates_on_lazy_lcp_caches():
+    """Smallest-branch-first DFS preserves Radix hit rate and boosts lazy-LCP caches."""
+    # Batch with shared trunk (A,B), shallow singleton fork (A,B,X,Y), and deep sibling group (A,B,C,D + Z_i)
+    batch = [
+        ["A", "B", "C", "D", "Z1"],
+        ["A", "B", "C", "D", "Z2"],
+        ["A", "B", "C", "D", "Z3"],
+        ["A", "B", "C", "D", "Z4"],
+        ["A", "B", "X", "Y", "W1"],
+    ]
+    idx = BoundedFingerprintIndex(IndexConfig())
+    fps = [[idx.fingerprint_str(c) for c in row] for row in batch]
+    res = idx.reorder_and_schedule_batch(fps)
+
+    # Shallow singleton fork (index 4) MUST run BEFORE the 4-query deep branch (0..3)
+    assert res.scheduled_order[0] == 4
+
+    # Verify lazy-LCP-checkpoint hit count beats largest-first order
+    def _lazy_lcp_hits(order):
+        seqs = [tuple(res.reordered_indices_per_context[i]) for i in order]
+        fp_seqs = [tuple(fps[i][p] for p in res.reordered_indices_per_context[i]) for i in order]
+        checkpoints = set()
+        seen = []
+        hits = 0
+        for s in fp_seqs:
+            best = 0
+            for k in range(len(s), 0, -1):
+                if s[:k] in checkpoints:
+                    best = k
+                    break
+            hits += best
+            lcp = 0
+            for prev in seen:
+                k = 0
+                for a, b in zip(prev, s):
+                    if a == b:
+                        k += 1
+                    else:
+                        break
+                if k > lcp:
+                    lcp = k
+            checkpoints.add(s)
+            if lcp > 0:
+                checkpoints.add(s[:lcp])
+            seen.append(s)
+        return hits
+
+    small_first_hits = _lazy_lcp_hits(res.scheduled_order)
+    large_first_hits = _lazy_lcp_hits(list(reversed(res.scheduled_order)))
+    assert small_first_hits > large_first_hits

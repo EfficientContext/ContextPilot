@@ -215,9 +215,14 @@ class DispatchConfig:
             raise ValueError("vnodes_per_worker must be >= 1")
         if not self.partition_strategy or not isinstance(self.partition_strategy, str):
             raise ValueError("partition_strategy must be a non-empty string")
-        if self.include_relevance_hint not in ("if_reordered", "always", "never"):
+        if self.include_relevance_hint not in (
+            "if_reordered",
+            "anchored_if_reordered",
+            "always",
+            "never",
+        ):
             raise ValueError(
-                "include_relevance_hint must be 'if_reordered', 'always', or 'never'"
+                "include_relevance_hint must be 'if_reordered', 'anchored_if_reordered', 'always', or 'never'"
             )
 
 

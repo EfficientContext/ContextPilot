@@ -122,16 +122,23 @@ class OpenAIChatCompiler:
         # positional hints unless every chunk carries a matching ordinal anchor:
         # - "never": omit hint and keep chunk text untouched
         # - "if_reordered": emit hint only if chunks already have ordinal anchors
-        # - "always": attach prefix-stable `[#i]` anchors when absent so hints resolve
+        # - "anchored_if_reordered": always attach prefix-stable `[#i]` anchors
+        #   (so reordered and unreordered queries keep byte-identical prefixes)
+        #   and emit the trailing relevance hint only when reordered
+        # - "always": attach prefix-stable `[#i]` anchors when absent and always emit hint
         rendered_docs = list(reordered_docs)
         has_anchors = docs_have_ordinal_anchors(rendered_docs)
         was_reordered = list(reordered_docs) != list(original_docs)
-        if include_relevance_hint == "always" and rendered_docs and not has_anchors:
-            rendered_docs = number_docs_prefix_stable(rendered_docs)
-            orig_map = dict(zip(reordered_docs, rendered_docs))
-            original_for_tail = [orig_map.get(d, d) for d in original_docs]
+        if include_relevance_hint in ("always", "anchored_if_reordered") and rendered_docs:
+            if not has_anchors:
+                rendered_docs = number_docs_prefix_stable(rendered_docs)
+                orig_map = dict(zip(reordered_docs, rendered_docs))
+                original_for_tail = [orig_map.get(d, d) for d in original_docs]
+            else:
+                original_for_tail = list(original_docs)
+            tail_mode = "always" if include_relevance_hint == "always" else "if_reordered"
             user_tail, _ = build_user_tail(
-                rendered_docs, original_for_tail, query, "always"
+                rendered_docs, original_for_tail, query, tail_mode
             )
         else:
             effective_hint = (

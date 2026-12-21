@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from .analytics import StreamingTraceAnalyzer, StreamReport
 from .core import (
     ArtifactStorePort,
+    BlobStorePort,
     CP1Config,
     HealthReport,
     HealthStatus,
@@ -113,7 +114,7 @@ class ContextPilotEngine:
         )
         self.index: Any = index or BoundedFingerprintIndex(self.config.index)
         self.dispatcher = dispatcher or SubtreeDispatcher(
-            self.config.router,
+            self.config.dispatch,
             partition_registry=partition_registry,
             wire_registry=wire_registry,
         )
@@ -145,16 +146,27 @@ class ContextPilotEngine:
         key_prefix: str = "cp1",
         node_id: Optional[str] = None,
         share_artifacts: bool = True,
+        blob_store: Optional[BlobStorePort] = None,
         **engine_kwargs: Any,
     ) -> "ContextPilotEngine":
-        """Create an in-process engine sharing live prefix & artifact state via Redis."""
+        """Create an in-process engine sharing live state via Redis (+ optional durable BlobStore).
+
+        When ``blob_store`` (e.g. :class:`LocalFSBlobStore` or :class:`S3BlobStore`)
+        is provided, Redis holds ONLY tiny hot metadata and stale flags while heavy
+        artifact payloads are durably offloaded to the content-addressed blob store.
+        """
         cfg = config or CP1Config()
         p = key_prefix.rstrip(":")
         r_index = RedisPrefixIndex(
             redis_client, cfg.index, key_prefix=f"{p}:idx", node_id=node_id
         )
         r_store = (
-            RedisArtifactStore(redis_client, cfg.artifact_store, key_prefix=f"{p}:art")
+            RedisArtifactStore(
+                redis_client,
+                cfg.artifact_store,
+                key_prefix=f"{p}:art",
+                blob_store=blob_store,
+            )
             if share_artifacts
             else None
         )
@@ -431,7 +443,7 @@ class ContextPilotEngine:
         batch_group_ids: Optional[Sequence[Optional[Sequence[Any]]]] = None,
         batch_token_lens: Optional[Sequence[Optional[Sequence[int]]]] = None,
         num_workers: Optional[int] = None,
-        routing_mode: Optional[str] = None,
+        partition_strategy: Optional[str] = None,
         base_cache_key: Optional[str] = None,
         respect_model_policy: bool = True,
         record_in_live_index: bool = False,
@@ -450,8 +462,8 @@ class ContextPilotEngine:
 
         if respect_model_policy and not profile.allow_chunk_reorder:
             self.metrics.inc("policy_reorder_bypassed_total", n)
-            n_w = num_workers or self.config.router.num_workers
-            bkey = base_cache_key if base_cache_key is not None else self.config.router.base_cache_key
+            n_w = num_workers or self.config.dispatch.num_workers
+            bkey = base_cache_key if base_cache_key is not None else self.config.dispatch.base_cache_key
             raw_buckets = [
                 {
                     "worker_id": w,
@@ -507,7 +519,7 @@ class ContextPilotEngine:
                 schedule.subtrees,
                 schedule.root_fingerprints,
                 num_workers=num_workers,
-                routing_mode=routing_mode,
+                partition_strategy=partition_strategy,
                 base_cache_key=base_cache_key,
             )
             buckets = self.dispatcher.compile_buckets(

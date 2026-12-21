@@ -1,15 +1,13 @@
 """Explicit architectural ports (Protocols) for ContextPilot 1.0.
 
-Every stage in the 5-stage pipeline depends on these narrow structural
-interfaces rather than concrete implementations, enabling:
-  - Clean Dependency Injection in :class:`ContextPilotEngine`
-  - Open/Closed extension (custom wire compilers, splitters, partitioners,
-    or external Redis/Postgres backends) without editing core engine code.
+Every stage depends on narrow structural interfaces rather than concrete
+implementations, enabling clean Dependency Injection and Open/Closed extension
+across splitters, partitioners, wire compilers, blob stores, and indexes.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 
 @runtime_checkable
@@ -28,10 +26,14 @@ class ContentSplitter(Protocol):
 
 @runtime_checkable
 class PartitionStrategy(Protocol):
-    """Pluggable strategy assigning whole prefix subtrees to worker buckets."""
+    """Pluggable strategy for both batch subtree partitioning and online key routing."""
 
     @property
     def strategy_name(self) -> str: ...
+
+    def assign_key(self, key: Any, *, num_workers: int) -> int:
+        """Deterministically route a single online prefix root key to ``[0, num_workers)``."""
+        ...
 
     def assign_subtrees(
         self,
@@ -45,7 +47,7 @@ class PartitionStrategy(Protocol):
 
 @runtime_checkable
 class WireCompiler(Protocol):
-    """Pluggable provider wire-protocol compiler (zero if/elif provider switches)."""
+    """Pluggable provider wire-protocol compiler."""
 
     @property
     def provider_name(self) -> str: ...
@@ -70,6 +72,29 @@ class WireCompiler(Protocol):
         cache_breakpoints: Sequence[int] = (),
         include_relevance_hint: str = "if_reordered",
     ) -> Tuple[Dict[str, Any], bool]: ...
+
+
+@runtime_checkable
+class BlobStorePort(Protocol):
+    """Durable data-plane port for large content-addressed artifact payloads.
+
+    Separates heavy raw text payloads (stored on local FS, S3/COS/GCS, etc.)
+    from lightweight hot metadata and invalidation flags (stored in Redis).
+    """
+
+    def put_blob(self, content_hash: str, data: bytes) -> str:
+        """Idempotently store ``data`` under ``content_hash`` and return its blob URI."""
+        ...
+
+    def get_blob(self, blob_uri: str) -> Optional[bytes]:
+        """Load raw bytes by ``blob_uri``, or return ``None`` if absent."""
+        ...
+
+    def delete_blob(self, blob_uri: str) -> bool:
+        """Delete a blob if present; returns ``True`` if deleted."""
+        ...
+
+    def exists(self, blob_uri: str) -> bool: ...
 
 
 @runtime_checkable

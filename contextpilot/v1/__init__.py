@@ -1,10 +1,11 @@
 """ContextPilot 1.0 — Modular Context Optimization Package.
 
 Package layout:
-  - ``contextpilot.v1.core``      : Ports (Protocols), Config, PolicyRegistry, Telemetry
+  - ``contextpilot.v1.core``      : Ports (Protocols), Config, Policy Presets, Telemetry
   - ``contextpilot.v1.ingestion`` : MCPProtocolShield, pluggable StructuredUnitizer
-  - ``contextpilot.v1.storage``   : VersionedArtifactStore (SQLite WAL), SessionMemoryManager,
-                                    BoundedFingerprintIndex
+  - ``contextpilot.v1.storage``   : VersionedArtifactStore (SQLite WAL), Tiered Redis +
+                                    BlobStorePort (LocalFS / S3), SessionMemoryManager,
+                                    BoundedFingerprintIndex, RedisPrefixIndex
   - ``contextpilot.v1.dispatch``  : PartitionStrategyRegistry, WireCompilerRegistry, SubtreeDispatcher
   - ``contextpilot.v1.analytics`` : StreamingTraceAnalyzer
   - ``contextpilot.v1.engine``    : Thin DI facade (:class:`ContextPilotEngine`)
@@ -15,8 +16,10 @@ from .core import (
     DEFAULT_MODEL_PROFILES,
     ArtifactStoreConfig,
     ArtifactStorePort,
+    BlobStorePort,
     ContentSplitter,
     CP1Config,
+    DispatchConfig,
     HealthReport,
     HealthStatus,
     IndexConfig,
@@ -26,11 +29,12 @@ from .core import (
     PartitionStrategy,
     PolicyRegistry,
     PrefixIndexPort,
-    RouterConfig,
     SessionMemoryConfig,
     ShieldConfig,
     UnitizerConfig,
     WireCompiler,
+    build_default_policy_registry,
+    load_policy_registry_from_json,
     resolve_model_profile,
 )
 from .dispatch import (
@@ -69,10 +73,13 @@ from .storage import (
     BatchScheduleResult,
     BoundedFingerprintIndex,
     CompactionDecision,
+    InMemoryBlobStore,
+    LocalFSBlobStore,
     MemoryEntry,
     OnlineOrderResult,
     RedisArtifactStore,
     RedisPrefixIndex,
+    S3BlobStore,
     SessionMemoryManager,
     SliceResult,
     VersionedArtifactStore,
@@ -87,10 +94,12 @@ __all__ = [
     "ArtifactStoreConfig",
     "SessionMemoryConfig",
     "IndexConfig",
-    "RouterConfig",
+    "DispatchConfig",
     "ModelPolicyProfile",
     "DEFAULT_MODEL_PROFILES",
     "PolicyRegistry",
+    "build_default_policy_registry",
+    "load_policy_registry_from_json",
     "resolve_model_profile",
     "OnlineOptimizeResponse",
     "BatchOptimizeResponse",
@@ -98,6 +107,7 @@ __all__ = [
     "ContentSplitter",
     "PartitionStrategy",
     "WireCompiler",
+    "BlobStorePort",
     "ArtifactStorePort",
     "PrefixIndexPort",
     # Ingestion
@@ -118,6 +128,9 @@ __all__ = [
     # Storage & Indexing
     "VersionedArtifactStore",
     "RedisArtifactStore",
+    "LocalFSBlobStore",
+    "S3BlobStore",
+    "InMemoryBlobStore",
     "ArtifactRecord",
     "SliceResult",
     "SessionMemoryManager",

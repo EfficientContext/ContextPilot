@@ -70,6 +70,14 @@ class LPTPartitionStrategy:
     def strategy_name(self) -> str:
         return "lpt"
 
+    def assign_key(self, key: Any, *, num_workers: int) -> int:
+        if num_workers < 1:
+            raise ValueError("num_workers must be >= 1")
+        if num_workers == 1:
+            return 0
+        h = ConsistentHashRing._hash64(key)
+        return h % num_workers
+
     def assign_subtrees(
         self,
         subtrees: Sequence[Sequence[int]],
@@ -100,6 +108,9 @@ class ConsistentHashPartitionStrategy:
     @property
     def strategy_name(self) -> str:
         return "consistent_hash"
+
+    def assign_key(self, key: Any, *, num_workers: int) -> int:
+        return self.get_ring(num_workers).assign(key)
 
     def get_ring(self, num_workers: int) -> ConsistentHashRing:
         ring = self._rings.get(num_workers)

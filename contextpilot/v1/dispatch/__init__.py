@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from ..core.config import ModelPolicyProfile, RouterConfig
+from ..core.config import DispatchConfig, ModelPolicyProfile
 from .partitioning import (
     ConsistentHashPartitionStrategy,
     ConsistentHashRing,
@@ -40,32 +40,40 @@ class WorkerBucket:
 
 
 class SubtreeDispatcher:
-    """Clean Stage-5 coordinator: delegates partitioning & wire encoding to registries."""
+    """Clean Stage-5 coordinator: delegates ALL partitioning & wire encoding to registries."""
 
     def __init__(
         self,
-        config: Optional[RouterConfig] = None,
+        config: Optional[DispatchConfig] = None,
         *,
         partition_registry: Optional[PartitionStrategyRegistry] = None,
         wire_registry: Optional[WireCompilerRegistry] = None,
     ) -> None:
-        self.config = config or RouterConfig()
+        self.config = config or DispatchConfig()
         self.partition_registry = partition_registry or PartitionStrategyRegistry.default(
             vnodes_per_worker=self.config.vnodes_per_worker
         )
         self.wire_registry = wire_registry or WireCompilerRegistry.default()
-        self._default_ring = ConsistentHashRing(
-            num_workers=self.config.num_workers,
-            vnodes_per_worker=self.config.vnodes_per_worker,
-        )
 
     def assign_online_cache_key(
-        self, root_fingerprint: Optional[int], base_cache_key: Optional[str] = None
+        self,
+        root_fingerprint: Optional[int],
+        *,
+        base_cache_key: Optional[str] = None,
+        partition_strategy: Optional[str] = None,
+        num_workers: Optional[int] = None,
     ) -> Optional[str]:
+        """Delegate online cache-key routing strictly to the configured PartitionStrategy."""
         bkey = base_cache_key if base_cache_key is not None else self.config.base_cache_key
         if not bkey or root_fingerprint is None:
             return bkey
-        worker_id = self._default_ring.assign(f"root:{root_fingerprint}")
+        strategy = self.partition_registry.get(
+            partition_strategy or self.config.partition_strategy
+        )
+        worker_id = strategy.assign_key(
+            f"root:{root_fingerprint}",
+            num_workers=num_workers or self.config.num_workers,
+        )
         return f"{bkey}-w{worker_id}"
 
     def partition(
@@ -74,10 +82,12 @@ class SubtreeDispatcher:
         root_fingerprints: Sequence[Optional[int]],
         *,
         num_workers: Optional[int] = None,
-        routing_mode: Optional[str] = None,
+        partition_strategy: Optional[str] = None,
         base_cache_key: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        strategy = self.partition_registry.get(routing_mode or self.config.routing_mode)
+        strategy = self.partition_registry.get(
+            partition_strategy or self.config.partition_strategy
+        )
         return strategy.assign_subtrees(
             subtrees,
             root_fingerprints,

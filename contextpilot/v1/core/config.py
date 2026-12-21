@@ -1,4 +1,7 @@
-"""Typed, validated configuration and extensible PolicyRegistry for ContextPilot 1.0."""
+"""Pure typed configuration schemas and PolicyRegistry for ContextPilot 1.0.
+
+Contains zero vendor/model presets (see :mod:`contextpilot.v1.core.presets`).
+"""
 
 from __future__ import annotations
 
@@ -9,12 +12,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 @dataclass(frozen=True)
 class ModelPolicyProfile:
-    """Cost and prefix-reordering policy profile for a target LLM/provider.
-
-    Note: ``provider`` is an open string key resolved through
-    :class:`WireCompilerRegistry` rather than a closed enum, so custom
-    providers can be registered without modifying core config classes.
-    """
+    """Cost and prefix-reordering policy profile for a target LLM/provider."""
 
     name: str
     provider: str = "openai_responses"
@@ -43,76 +41,6 @@ class ModelPolicyProfile:
         if self.input_uncached_per_m <= 0:
             return 0.0
         return max(0.0, 1.0 - (self.cache_read_per_m / self.input_uncached_per_m))
-
-
-DEFAULT_MODEL_PROFILES: Dict[str, ModelPolicyProfile] = {
-    "gpt-6.3-astra": ModelPolicyProfile(
-        name="gpt-6.3-astra",
-        provider="openai_responses",
-        allow_chunk_reorder=True,
-        min_shared_tokens=2048,
-        input_uncached_per_m=8.00,
-        cache_read_per_m=0.40,
-        cache_write_surcharge_per_m=0.00,
-        output_per_m=40.00,
-        max_cache_breakpoints=0,
-    ),
-    "gpt-6.2-sol": ModelPolicyProfile(
-        name="gpt-6.2-sol",
-        provider="openai_responses",
-        allow_chunk_reorder=True,
-        min_shared_tokens=2048,
-        input_uncached_per_m=2.00,
-        cache_read_per_m=0.10,
-        cache_write_surcharge_per_m=0.00,
-        output_per_m=10.00,
-        max_cache_breakpoints=0,
-    ),
-    "claude-sonnet-5": ModelPolicyProfile(
-        name="claude-sonnet-5",
-        provider="anthropic_messages",
-        allow_chunk_reorder=True,
-        min_shared_tokens=1024,
-        input_uncached_per_m=2.00,
-        cache_read_per_m=0.20,
-        cache_write_surcharge_per_m=0.50,
-        output_per_m=10.00,
-        max_cache_breakpoints=3,
-    ),
-    "claude-opus-5-5": ModelPolicyProfile(
-        name="claude-opus-5-5",
-        provider="anthropic_messages",
-        allow_chunk_reorder=True,
-        min_shared_tokens=1024,
-        input_uncached_per_m=4.00,
-        cache_read_per_m=0.20,
-        cache_write_surcharge_per_m=1.00,
-        output_per_m=20.00,
-        max_cache_breakpoints=3,
-    ),
-    "deepseek-v4-pro": ModelPolicyProfile(
-        name="deepseek-v4-pro",
-        provider="deepseek_chat",
-        allow_chunk_reorder=True,
-        min_shared_tokens=1024,
-        input_uncached_per_m=0.55,
-        cache_read_per_m=0.30,
-        cache_write_surcharge_per_m=0.00,
-        output_per_m=2.00,
-        max_cache_breakpoints=0,
-    ),
-    "deepseek-v4.1-flash": ModelPolicyProfile(
-        name="deepseek-v4.1-flash",
-        provider="deepseek_chat",
-        allow_chunk_reorder=False,
-        min_shared_tokens=4096,
-        input_uncached_per_m=0.034,
-        cache_read_per_m=0.013,
-        cache_write_surcharge_per_m=0.00,
-        output_per_m=0.55,
-        max_cache_breakpoints=0,
-    ),
-}
 
 
 class PolicyRegistry:
@@ -149,44 +77,9 @@ class PolicyRegistry:
 
     @classmethod
     def default(cls, extra_profiles: Tuple[ModelPolicyProfile, ...] = ()) -> "PolicyRegistry":
-        reg = cls(DEFAULT_MODEL_PROFILES)
-        for p in extra_profiles:
-            reg.register(p)
-        reg.register_matcher(
-            lambda m: "claude" in m.lower() or "anthropic" in m.lower(),
-            lambda m: ModelPolicyProfile(name=m, provider="anthropic_messages"),
-        )
-        reg.register_matcher(
-            lambda m: "deepseek" in m.lower() and "flash" in m.lower(),
-            lambda m: ModelPolicyProfile(
-                name=m,
-                provider="deepseek_chat",
-                allow_chunk_reorder=False,
-                input_uncached_per_m=0.034,
-                cache_read_per_m=0.013,
-                output_per_m=0.55,
-            ),
-        )
-        reg.register_matcher(
-            lambda m: "deepseek" in m.lower(),
-            lambda m: ModelPolicyProfile(
-                name=m,
-                provider="deepseek_chat",
-                input_uncached_per_m=0.55,
-                cache_read_per_m=0.30,
-                output_per_m=2.00,
-            ),
-        )
-        return reg
+        from .presets import build_default_policy_registry
 
-
-def resolve_model_profile(
-    model_name: Optional[str],
-    custom_profiles: Optional[Dict[str, ModelPolicyProfile]] = None,
-) -> ModelPolicyProfile:
-    """Convenience helper backed by :meth:`PolicyRegistry.default`."""
-    reg = PolicyRegistry.default(tuple(custom_profiles.values()) if custom_profiles else ())
-    return reg.resolve(model_name)
+        return build_default_policy_registry(extra_profiles)
 
 
 @dataclass(frozen=True)
@@ -236,13 +129,14 @@ class UnitizerConfig:
 
 @dataclass(frozen=True)
 class ArtifactStoreConfig:
-    """Configuration for Stage 3 Storage: Bounded LRU + optional SQLite WAL Store."""
+    """Configuration for Stage 3 Storage: Bounded LRU, WAL, or Tiered Blob Store."""
 
     max_memory_bytes: int = 64 * 1024 * 1024
     max_entries: int = 10_000
     ttl_seconds: float = 86_400.0
     db_path: Optional[Path] = None
     wal_synchronous: str = "NORMAL"
+    inline_blob_threshold_bytes: int = 4096  # Payloads above this spill to BlobStorePort when attached
 
     def __post_init__(self) -> None:
         if self.max_memory_bytes < 64 * 1024:
@@ -253,6 +147,8 @@ class ArtifactStoreConfig:
             raise ValueError("ttl_seconds must be > 0")
         if self.wal_synchronous not in ("NORMAL", "FULL", "OFF"):
             raise ValueError("wal_synchronous must be NORMAL, FULL, or OFF")
+        if self.inline_blob_threshold_bytes < 0:
+            raise ValueError("inline_blob_threshold_bytes must be >= 0")
 
 
 @dataclass(frozen=True)
@@ -303,12 +199,12 @@ class IndexConfig:
 
 
 @dataclass(frozen=True)
-class RouterConfig:
+class DispatchConfig:
     """Configuration for Stage 5: Partitioning Strategy & Wire Compilation."""
 
     num_workers: int = 4
     vnodes_per_worker: int = 64
-    routing_mode: str = "lpt"  # key resolved via PartitionStrategyRegistry
+    partition_strategy: str = "lpt"
     include_relevance_hint: str = "if_reordered"
     base_cache_key: Optional[str] = "cp1"
 
@@ -317,8 +213,8 @@ class RouterConfig:
             raise ValueError("num_workers must be >= 1")
         if self.vnodes_per_worker < 1:
             raise ValueError("vnodes_per_worker must be >= 1")
-        if not self.routing_mode or not isinstance(self.routing_mode, str):
-            raise ValueError("routing_mode must be a non-empty string")
+        if not self.partition_strategy or not isinstance(self.partition_strategy, str):
+            raise ValueError("partition_strategy must be a non-empty string")
         if self.include_relevance_hint not in ("if_reordered", "always", "never"):
             raise ValueError(
                 "include_relevance_hint must be 'if_reordered', 'always', or 'never'"
@@ -334,7 +230,7 @@ class CP1Config:
     artifact_store: ArtifactStoreConfig = field(default_factory=ArtifactStoreConfig)
     session_memory: SessionMemoryConfig = field(default_factory=SessionMemoryConfig)
     index: IndexConfig = field(default_factory=IndexConfig)
-    router: RouterConfig = field(default_factory=RouterConfig)
+    dispatch: DispatchConfig = field(default_factory=DispatchConfig)
     fail_open: bool = True
     latency_budget_ms: float = 250.0
     custom_profiles: Tuple[ModelPolicyProfile, ...] = ()
@@ -367,7 +263,7 @@ class CP1Config:
         state_dir: Path,
         *,
         num_workers: int = 8,
-        routing_mode: str = "consistent_hash",
+        partition_strategy: str = "consistent_hash",
     ) -> "CP1Config":
         state_dir = Path(state_dir)
         return cls(
@@ -382,9 +278,9 @@ class CP1Config:
                 max_memory_bytes=128 * 1024 * 1024,
                 snapshot_path=state_dir / "index_snapshot.json",
             ),
-            router=RouterConfig(
+            dispatch=DispatchConfig(
                 num_workers=num_workers,
-                routing_mode=routing_mode,
+                partition_strategy=partition_strategy,
             ),
             fail_open=True,
             latency_budget_ms=150.0,

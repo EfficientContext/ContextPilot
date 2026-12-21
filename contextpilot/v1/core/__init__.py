@@ -1,24 +1,29 @@
-"""Core contracts, configuration, policy registry, and telemetry."""
+"""Core contracts, configuration schemas, policy presets, and telemetry."""
 
 from .config import (
-    DEFAULT_MODEL_PROFILES,
     ArtifactStoreConfig,
     CP1Config,
+    DispatchConfig,
     IndexConfig,
     ModelPolicyProfile,
     PolicyRegistry,
-    RouterConfig,
     SessionMemoryConfig,
     ShieldConfig,
     UnitizerConfig,
-    resolve_model_profile,
 )
 from .interfaces import (
     ArtifactStorePort,
+    BlobStorePort,
     ContentSplitter,
     PartitionStrategy,
     PrefixIndexPort,
     WireCompiler,
+)
+from .presets import (
+    DEFAULT_MODEL_PROFILES,
+    build_default_policy_registry,
+    load_policy_registry_from_json,
+    resolve_model_profile,
 )
 from .telemetry import HealthReport, HealthStatus, LatencyReservoir, MetricsRegistry
 
@@ -29,14 +34,17 @@ __all__ = [
     "ArtifactStoreConfig",
     "SessionMemoryConfig",
     "IndexConfig",
-    "RouterConfig",
+    "DispatchConfig",
     "ModelPolicyProfile",
-    "DEFAULT_MODEL_PROFILES",
     "PolicyRegistry",
+    "DEFAULT_MODEL_PROFILES",
+    "build_default_policy_registry",
+    "load_policy_registry_from_json",
     "resolve_model_profile",
     "ContentSplitter",
     "PartitionStrategy",
     "WireCompiler",
+    "BlobStorePort",
     "ArtifactStorePort",
     "PrefixIndexPort",
     "HealthReport",

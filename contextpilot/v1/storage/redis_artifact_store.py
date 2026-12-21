@@ -14,6 +14,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.config import ArtifactStoreConfig
+from ..core.interfaces import BlobStorePort
 from .artifact_store import ArtifactRecord, SliceResult
 
 
@@ -36,13 +37,16 @@ class RedisArtifactStore:
         config: Optional[ArtifactStoreConfig] = None,
         *,
         key_prefix: str = "cp1:art",
+        blob_store: Optional[BlobStorePort] = None,
     ) -> None:
         self.client = client
         self.config = config or ArtifactStoreConfig()
         self.key_prefix = key_prefix.rstrip(":")
+        self.blob_store = blob_store
         self._lock = threading.Lock()
         self._evictions = 0
         self._stale_invalidations = 0
+        self._blobs_offloaded = 0
         self._closed = False
 
     @classmethod
@@ -153,6 +157,19 @@ class RedisArtifactStore:
             metadata=meta,
         )
 
+        # Data-plane offloading: keep Redis RAM strictly for tiny metadata when BlobStorePort is attached
+        payload_bytes = content.encode("utf-8", errors="replace")
+        blob_uri = ""
+        inline_payload = content
+        if (
+            self.blob_store is not None
+            and len(payload_bytes) > self.config.inline_blob_threshold_bytes
+        ):
+            blob_uri = self.blob_store.put_blob(content_hash, payload_bytes)
+            inline_payload = ""
+            with self._lock:
+                self._blobs_offloaded += 1
+
         pipe = self.client.pipeline(transaction=False)
         # Mark all prior versions of this resource stale across all Pods
         for old_id in prior_ids:
@@ -174,7 +191,8 @@ class RedisArtifactStore:
                 "expires_at": str(record.expires_at),
                 "is_stale": "0",
                 "metadata_json": json.dumps(record.metadata, sort_keys=True, ensure_ascii=False),
-                "payload": content,
+                "blob_uri": blob_uri,
+                "payload": inline_payload,
             },
         )
         pipe.expire(item_key, ttl)
@@ -240,8 +258,19 @@ class RedisArtifactStore:
             is_stale=(d.get("is_stale") == "1"),
             metadata=json.loads(d["metadata_json"]) if d.get("metadata_json") else {},
         )
+        blob_uri = d.get("blob_uri", "")
+        if blob_uri:
+            if self.blob_store is None:
+                return None
+            raw_blob = self.blob_store.get_blob(blob_uri)
+            if raw_blob is None:
+                return None
+            payload = raw_blob.decode("utf-8", errors="replace")
+        else:
+            payload = d.get("payload", "")
+
         self.client.zadd(self._k_lru(), {artifact_id: ts})
-        return rec, d.get("payload", "")
+        return rec, payload
 
     def read_slice(
         self,
@@ -337,6 +366,8 @@ class RedisArtifactStore:
                 "disk_entries": entries,
                 "evictions": self._evictions,
                 "stale_invalidations": self._stale_invalidations,
+                "tiered_blob_store": self.blob_store is not None,
+                "blobs_offloaded": self._blobs_offloaded,
                 "durable_wal": False,
             }
 

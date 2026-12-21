@@ -38,6 +38,7 @@ from contextpilot.v1 import (
     ContentKind,
     ContextPilotEngine,
     CP1Config,
+    DispatchConfig,
     HealthStatus,
     IndexConfig,
     MCPProtocolShield,
@@ -45,7 +46,6 @@ from contextpilot.v1 import (
     PartitionStrategyRegistry,
     PolicyRegistry,
     PrefixTrieBreakpointPlanner,
-    RouterConfig,
     SessionMemoryConfig,
     SessionMemoryManager,
     ShieldConfig,
@@ -55,6 +55,7 @@ from contextpilot.v1 import (
     UnitizerRegistry,
     VersionedArtifactStore,
     WireCompilerRegistry,
+    load_policy_registry_from_json,
 )
 
 
@@ -77,7 +78,7 @@ def test_config_rejects_unbounded_or_invalid_limits():
     with pytest.raises(ValueError):
         ArtifactStoreConfig(ttl_seconds=-1.0)
     with pytest.raises(ValueError):
-        RouterConfig(routing_mode="")
+        DispatchConfig(partition_strategy="")
     with pytest.raises(KeyError):
         PartitionStrategyRegistry.default().get("nonexistent_strategy")
     with pytest.raises(ValueError):
@@ -578,7 +579,7 @@ def test_streaming_trace_analyzer_handles_large_stream_and_malformed_lines(tmp_p
 # ---------------------------------------------------------------------------
 
 
-def test_pluggable_wire_compiler_splitter_and_partitioner_via_di():
+def test_pluggable_wire_compiler_splitter_partitioner_and_json_presets(tmp_path: Path):
     class CustomGeminiWireCompiler:
         @property
         def provider_name(self) -> str:
@@ -623,6 +624,9 @@ def test_pluggable_wire_compiler_splitter_and_partitioner_via_di():
         def strategy_name(self) -> str:
             return "single_serial"
 
+        def assign_key(self, key, *, num_workers: int) -> int:
+            return 7  # Custom online routing proves zero hardcoded ring bypass
+
         def assign_subtrees(self, subtrees, root_fingerprints, *, num_workers, base_cache_key=None):
             merged = [idx for st in subtrees for idx in st]
             return [{
@@ -641,11 +645,16 @@ def test_pluggable_wire_compiler_splitter_and_partitioner_via_di():
     unit_reg = UnitizerRegistry.default()
     unit_reg.register(CustomSqlSplitter(), prepend=True)
 
-    pol_reg = PolicyRegistry.default()
-    pol_reg.register(ModelPolicyProfile(name="gemini-3-pro", provider="gemini_context_cache"))
+    # Load model preset cleanly from external JSON config (zero core edits)
+    preset_file = tmp_path / "models.json"
+    preset_file.write_text(
+        json.dumps([{"name": "gemini-3-pro", "provider": "gemini_context_cache"}]),
+        encoding="utf-8",
+    )
+    pol_reg = load_policy_registry_from_json(preset_file, include_defaults=False)
 
     with ContextPilotEngine(
-        CP1Config(router=RouterConfig(routing_mode="single_serial", base_cache_key="gem")),
+        CP1Config(dispatch=DispatchConfig(partition_strategy="single_serial", base_cache_key="gem")),
         policy_registry=pol_reg,
         wire_registry=wire_reg,
         partition_registry=part_reg,
@@ -654,6 +663,10 @@ def test_pluggable_wire_compiler_splitter_and_partitioner_via_di():
         u_res = engine.unitize("SELECT * FROM clauses; SELECT * FROM parties;", source_uri="q.sql")
         assert u_res.detected_kind == "sql"
         assert len(u_res.units) == 2
+
+        # Online routing MUST delegate to SingleQueuePartitioner.assign_key -> "gem-w7"
+        online_res = engine.optimize_online(["c1", "c2"], "q_online", model="gemini-3-pro")
+        assert online_res.compiled.payload["cached_content_key"] == "gem-w7"
 
         b_res = engine.optimize_batch(
             [["c1", "c2"], ["c2", "c1"]],

@@ -9,10 +9,12 @@ daemon during unit tests.
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import pytest
@@ -23,8 +25,10 @@ from contextpilot.v1 import (
     CP1Config,
     HealthStatus,
     IndexConfig,
+    LocalFSBlobStore,
     RedisArtifactStore,
     RedisPrefixIndex,
+    S3BlobStore,
     SessionMemoryConfig,
 )
 
@@ -424,3 +428,102 @@ def test_multipod_concurrency_and_redis_outage_fail_open():
         shared_redis.fail_with = None
         for p in pods:
             p.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Tiered Control/Data Plane: Redis Metadata + Durable BlobStore (FS & S3)
+# ---------------------------------------------------------------------------
+
+
+def test_tiered_redis_metadata_with_local_fs_and_s3_blob_stores(tmp_path: Path):
+    shared_redis = _InMemoryRedisBackend()
+    fs_blobs = LocalFSBlobStore(tmp_path / "shared_blobs")
+    cfg = CP1Config(
+        artifact_store=ArtifactStoreConfig(
+            max_entries=100,
+            ttl_seconds=3600.0,
+            inline_blob_threshold_bytes=512,
+        ),
+        session_memory=SessionMemoryConfig(spill_threshold_chars=300, preview_chars=60),
+    )
+
+    pod_a = ContextPilotEngine.with_redis(
+        shared_redis, cfg, key_prefix="tiered", node_id="pod-a", blob_store=fs_blobs
+    )
+    pod_b = ContextPilotEngine.with_redis(
+        shared_redis, cfg, key_prefix="tiered", node_id="pod-b", blob_store=fs_blobs
+    )
+    try:
+        # Large artifact (> 512 bytes) -> metadata in Redis, heavy body offloaded to LocalFSBlobStore
+        large_doc = "\n".join(f"row {i}: detailed contract schedule text" for i in range(1, 81))
+        e_a = pod_a.ingest_tool_result(
+            "s-1", tool_name="read_file", content=large_doc, resource_uri="schedule.txt"
+        )
+        assert e_a.spilled is True and e_a.artifact_id is not None
+
+        # Verify Redis RAM holds ZERO heavy payload bytes — only tiny metadata + blob_uri
+        raw_hash = shared_redis.hgetall(f"tiered:art:item:{e_a.artifact_id}")
+        assert raw_hash["payload"] == ""
+        assert raw_hash["blob_uri"].startswith("fileblob://")
+        assert fs_blobs.exists(raw_hash["blob_uri"])
+
+        # Content-addressed dedup: second session storing identical payload writes ZERO extra blob files
+        e_dup = pod_b.ingest_tool_result(
+            "s-2", tool_name="read_file", content=large_doc, resource_uri="copy_schedule.txt"
+        )
+        assert e_dup.artifact_id is not None
+        blob_files = list((tmp_path / "shared_blobs").rglob("*.blob"))
+        assert len(blob_files) == 1
+
+        # Pod B reads lines 40..42 transparently from durable blob store
+        sl = pod_b.read_artifact_slice(e_a.artifact_id, start_line=40, end_line=42)
+        assert sl is not None and not sl.is_stale
+        assert "row 40: detailed contract schedule text" in sl.content
+
+        # Pod B invalidates resource -> Redis control plane marks STALE instantaneously for Pod A
+        pod_b.invalidate_resource("s-1", "schedule.txt")
+        sl_stale = pod_a.read_artifact_slice(e_a.artifact_id, start_line=1, end_line=2)
+        assert sl_stale is not None and sl_stale.is_stale is True
+        assert pod_a.artifact_store.stats()["tiered_blob_store"] is True
+        assert pod_a.artifact_store.stats()["blobs_offloaded"] >= 1
+    finally:
+        pod_a.close()
+        pod_b.close()
+
+    # S3BlobStore adapter verification with a minimal boto3-compatible fake S3 client
+    class _FakeS3Client:
+        def __init__(self) -> None:
+            self.objects: Dict[Tuple[str, str], bytes] = {}
+
+        def put_object(self, *, Bucket: str, Key: str, Body: bytes) -> None:
+            self.objects[(Bucket, Key)] = bytes(Body)
+
+        def get_object(self, *, Bucket: str, Key: str) -> Dict[str, Any]:
+            if (Bucket, Key) not in self.objects:
+                raise KeyError("NoSuchKey")
+            return {"Body": io.BytesIO(self.objects[(Bucket, Key)])}
+
+        def head_object(self, *, Bucket: str, Key: str) -> Dict[str, Any]:
+            if (Bucket, Key) not in self.objects:
+                raise KeyError("404")
+            return {"ContentLength": len(self.objects[(Bucket, Key)])}
+
+        def delete_object(self, *, Bucket: str, Key: str) -> None:
+            self.objects.pop((Bucket, Key), None)
+
+    fake_s3 = _FakeS3Client()
+    s3_store = S3BlobStore(fake_s3, bucket="legal-artifacts", prefix="prod/cp1")
+    with ContextPilotEngine.with_redis(
+        shared_redis, cfg, key_prefix="s3tiered", node_id="pod-s3", blob_store=s3_store
+    ) as eng_s3:
+        payload = "\n".join(f"clause {i}: indemnification obligation text" for i in range(1, 61))
+        ent = eng_s3.ingest_tool_result(
+            "s-s3", tool_name="read_pdf", content=payload, resource_uri="msa.pdf"
+        )
+        assert ent.artifact_id is not None
+        assert len(fake_s3.objects) == 1
+        raw_h = shared_redis.hgetall(f"s3tiered:art:item:{ent.artifact_id}")
+        assert raw_h["payload"] == ""
+        assert raw_h["blob_uri"].startswith("s3://legal-artifacts/prod/cp1/")
+        sl_s3 = eng_s3.read_artifact_slice(ent.artifact_id, start_line=10, end_line=11)
+        assert sl_s3 is not None and "clause 10:" in sl_s3.content

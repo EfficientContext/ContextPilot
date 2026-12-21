@@ -1,6 +1,6 @@
 # ContextPilot 1.0 Architecture
 
-`contextpilot.v1` is a zero-heavy-dependency (pure Python stdlib), thread-safe, fail-open, resource-bounded context optimization package organized into five cohesive domain subpackages with explicit `Protocol` ports and pluggable registries (zero hardcoded provider or splitter `if/elif` chains).
+`contextpilot.v1` is a zero-heavy-dependency (pure Python stdlib), thread-safe, fail-open, resource-bounded context optimization package organized into five cohesive domain subpackages with explicit `Protocol` ports and pluggable registries.
 
 ---
 
@@ -10,21 +10,23 @@
 contextpilot/v1/
 ├── __init__.py                 # Public facade exports
 ├── engine.py                   # Thin DI orchestration facade (ContextPilotEngine)
-├── core/                       # Shared contracts, configs, policies, observability
-│   ├── interfaces.py           # Explicit Protocols (ContentSplitter, PartitionStrategy, WireCompiler, Ports)
-│   ├── config.py               # Validated immutable configs + extensible PolicyRegistry
+├── core/                       # Shared contracts, configs, presets, observability
+│   ├── interfaces.py           # Explicit Protocols (ContentSplitter, PartitionStrategy, WireCompiler, BlobStorePort, Ports)
+│   ├── config.py               # Pure validated immutable schemas (CP1Config, DispatchConfig, PolicyRegistry)
+│   ├── presets.py              # Isolated empirical model policy presets + external JSON loader
 │   └── telemetry.py            # MetricsRegistry, LatencyReservoir, HealthReport, Prometheus text
 ├── ingestion/                  # Stages ① & ②: Request normalization & semantic chunking
 │   ├── shield.py               # MCPProtocolShield (canonical JSON, noise scrubbing, cold MCP isolation)
 │   └── unitizer.py             # Pluggable ContentSplitter plugins + UnitizerRegistry
 ├── storage/                    # Stages ③ & ④: Stateful bounded storage & indexing
-│   ├── artifact_store.py       # Bounded LRU + durable SQLite WAL VersionedArtifactStore
+│   ├── artifact_store.py       # Single-node bounded LRU + durable SQLite WAL VersionedArtifactStore
+│   ├── blob_store.py           # Durable content-addressed data plane (LocalFSBlobStore, S3BlobStore)
 │   ├── session_memory.py       # Prefix-frozen append-only SessionMemoryManager + break-even compactor
-│   ├── fingerprint_index.py    # 64-bit BoundedFingerprintIndex + O(log N) TTL heap + SHA-256 snapshots
-│   ├── redis_index.py          # Multi-Pod shared RedisPrefixIndex (PrefixIndexPort)
-│   └── redis_artifact_store.py # Multi-Pod shared RedisArtifactStore (ArtifactStorePort)
+│   ├── fingerprint_index.py    # Single-node 64-bit BoundedFingerprintIndex + O(log N) TTL heap + SHA-256 snapshots
+│   ├── redis_index.py          # Multi-Pod shared ephemeral control-plane RedisPrefixIndex (PrefixIndexPort)
+│   └── redis_artifact_store.py # Multi-Pod tiered Redis metadata + BlobStorePort offload (ArtifactStorePort)
 ├── dispatch/                   # Stage ⑤: Strictly decoupled Partitioning & Wire Compilation
-│   ├── __init__.py             # SubtreeDispatcher (composes Partition + Wire registries)
+│   ├── __init__.py             # SubtreeDispatcher (delegates online & batch routing to registries)
 │   ├── partitioning.py         # ConsistentHashRing, LPTPartitionStrategy, ConsistentHashPartitionStrategy, Registry
 │   └── wire/                   # Provider Wire Adapters (Open/Closed Principle)
 │       ├── __init__.py         # WireCompilerRegistry
@@ -36,15 +38,13 @@ contextpilot/v1/
 
 ---
 
-## 2. Why Every Extension Point Is Non-Ad-Hoc
+## 2. Storage Tier Boundary (Ephemeral Hint vs Durable Truth)
 
-| Concern | Old Flat Pattern (Removed) | Modular 1.0 Extension Point |
-| :--- | :--- | :--- |
-| **Provider Wire Format** | Hardcoded `if provider == "anthropic"...` inside `router.py` | Implement `WireCompiler` protocol and call `WireCompilerRegistry.register(...)` |
-| **Subtree Partitioning** | Mixed into `router.py` with `if mode == "consistent_hash"...` | Implement `PartitionStrategy` protocol and call `PartitionStrategyRegistry.register(...)` |
-| **Content Unitization** | `if kind == JSON ... elif kind == CSV ...` in `unitizer.py` | Implement `ContentSplitter` protocol and call `UnitizerRegistry.register(...)` |
-| **Model Policy Rules** | Inline string matching inside helper function | Register exact profiles or predicates in `PolicyRegistry` |
-| **Engine Composition** | Tightly coupled concrete construction | Full Dependency Injection in `ContextPilotEngine(...)` |
+| State Type | Data Nature | Single-Node Embedded | Multi-Pod Stateless Cluster |
+| :--- | :--- | :--- | :--- |
+| **Prefix Fingerprint Index** | Ephemeral advisory hint (5–60 min TTL; loss = 1 cold start, zero correctness impact) | `BoundedFingerprintIndex` (64-bit RAM LRU + atomic snapshot) | `RedisPrefixIndex` (2–3 pipelined RTTs, ZSET LRU/TTL, zero raw text) |
+| **Artifact Version Metadata & Invalidation** | Correctness-critical stale-read control plane (`~200 B/entry`) | `VersionedArtifactStore` (SQLite WAL atomic transaction) | `RedisArtifactStore` control-plane hashes + atomic cross-Pod `is_stale` |
+| **Large Artifact Raw Payloads** | Correctness-critical multi-KB/MB tool outputs | SQLite WAL | Offloaded via `BlobStorePort` (`LocalFSBlobStore` / `S3BlobStore`), content-addressed & deduplicated; Redis stores `payload=""` + `blob_uri` only |
 
 ---
 

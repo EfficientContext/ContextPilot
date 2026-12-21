@@ -29,12 +29,28 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING
 
-__version__ = "0.5.0"
+__version__ = "1.0.0"
 
 # Map each public name to the submodule that defines it. Submodules are imported
 # on first attribute access, so importing ``contextpilot`` (or any lightweight
 # subpackage like ``hermes_opportunities``) never eagerly drags in SciPy/NumPy.
 _LAZY_EXPORTS = {
+    # ContextPilot 1.0 production engine (zero heavy dependencies, modular subpackages)
+    "ContextPilotEngine": ".v1",
+    "CP1Config": ".v1",
+    "ModelPolicyProfile": ".v1",
+    "PolicyRegistry": ".v1",
+    "MCPProtocolShield": ".v1",
+    "StructuredUnitizer": ".v1",
+    "UnitizerRegistry": ".v1",
+    "VersionedArtifactStore": ".v1",
+    "SessionMemoryManager": ".v1",
+    "BoundedFingerprintIndex": ".v1",
+    "SubtreeDispatcher": ".v1",
+    "PartitionStrategyRegistry": ".v1",
+    "WireCompilerRegistry": ".v1",
+    "ConsistentHashRing": ".v1",
+    "StreamingTraceAnalyzer": ".v1",
     # High-level pipeline API
     "RAGPipeline": ".pipeline",
     "RetrieverConfig": ".pipeline",

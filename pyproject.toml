@@ -44,6 +44,7 @@ contextpilot-llama-server = "contextpilot._llamacpp_hook:main"
 
 [project.optional-dependencies]
 gpu = ["cupy-cuda12x"]
+redis = ["redis>=5.0"]
 dev = ["black", "bumpver", "isort", "pip-tools", "pytest", "pytest-cov", "ipython", "pytest-asyncio", "pyzmq", "msgspec"]
 sglang = ["sglang>=0.5"]
 

@@ -20,7 +20,9 @@ contextpilot/v1/
 ├── storage/                    # Stages ③ & ④: Stateful bounded storage & indexing
 │   ├── artifact_store.py       # Bounded LRU + durable SQLite WAL VersionedArtifactStore
 │   ├── session_memory.py       # Prefix-frozen append-only SessionMemoryManager + break-even compactor
-│   └── fingerprint_index.py    # 64-bit BoundedFingerprintIndex + O(log N) TTL heap + SHA-256 snapshots
+│   ├── fingerprint_index.py    # 64-bit BoundedFingerprintIndex + O(log N) TTL heap + SHA-256 snapshots
+│   ├── redis_index.py          # Multi-Pod shared RedisPrefixIndex (PrefixIndexPort)
+│   └── redis_artifact_store.py # Multi-Pod shared RedisArtifactStore (ArtifactStorePort)
 ├── dispatch/                   # Stage ⑤: Strictly decoupled Partitioning & Wire Compilation
 │   ├── __init__.py             # SubtreeDispatcher (composes Partition + Wire registries)
 │   ├── partitioning.py         # ConsistentHashRing, LPTPartitionStrategy, ConsistentHashPartitionStrategy, Registry

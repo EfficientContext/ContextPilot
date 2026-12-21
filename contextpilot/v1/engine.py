@@ -50,6 +50,8 @@ from .storage import (
     CompactionDecision,
     MemoryEntry,
     OnlineOrderResult,
+    RedisArtifactStore,
+    RedisPrefixIndex,
     SessionMemoryManager,
     SliceResult,
     VersionedArtifactStore,
@@ -133,6 +135,30 @@ class ContextPilotEngine:
                     logger.warning(msg)
                     self._startup_warnings.append(msg)
                     self.metrics.inc("fail_open_fallback_total")
+
+    @classmethod
+    def with_redis(
+        cls,
+        redis_client: Any,
+        config: Optional[CP1Config] = None,
+        *,
+        key_prefix: str = "cp1",
+        node_id: Optional[str] = None,
+        share_artifacts: bool = True,
+        **engine_kwargs: Any,
+    ) -> "ContextPilotEngine":
+        """Create an in-process engine sharing live prefix & artifact state via Redis."""
+        cfg = config or CP1Config()
+        p = key_prefix.rstrip(":")
+        r_index = RedisPrefixIndex(
+            redis_client, cfg.index, key_prefix=f"{p}:idx", node_id=node_id
+        )
+        r_store = (
+            RedisArtifactStore(redis_client, cfg.artifact_store, key_prefix=f"{p}:art")
+            if share_artifacts
+            else None
+        )
+        return cls(cfg, index=r_index, artifact_store=r_store, **engine_kwargs)
 
     # ---- Lifecycle ----
 
@@ -571,6 +597,10 @@ class ContextPilotEngine:
         warnings: List[str] = list(self._startup_warnings)
         status = HealthStatus.UNHEALTHY if self._closed else HealthStatus.HEALTHY
 
+        if idx_st.get("reachable") is False or art_st.get("reachable") is False:
+            warnings.append("shared storage backend is unreachable")
+            if status == HealthStatus.HEALTHY:
+                status = HealthStatus.DEGRADED
         if idx_st["memory_bytes"] > 0.90 * idx_st["max_memory_bytes"]:
             warnings.append("index memory usage above 90% of configured cap")
             if status == HealthStatus.HEALTHY:

@@ -71,6 +71,8 @@ from .storage import (
     CompactionDecision,
     MemoryEntry,
     OnlineOrderResult,
+    RedisArtifactStore,
+    RedisPrefixIndex,
     SessionMemoryManager,
     SliceResult,
     VersionedArtifactStore,
@@ -115,12 +117,14 @@ __all__ = [
     "PlainTextSplitter",
     # Storage & Indexing
     "VersionedArtifactStore",
+    "RedisArtifactStore",
     "ArtifactRecord",
     "SliceResult",
     "SessionMemoryManager",
     "MemoryEntry",
     "CompactionDecision",
     "BoundedFingerprintIndex",
+    "RedisPrefixIndex",
     "OnlineOrderResult",
     "BatchScheduleResult",
     # Dispatch (Partitioning + Wire Compilers)

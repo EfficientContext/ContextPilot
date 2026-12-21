@@ -28,72 +28,100 @@ class ContentKind(str, Enum):
     CSV = "csv"
     CODE_PYTHON = "code_python"
     DOCUMENT = "document"
+    PASSTHROUGH = "passthrough"
     PLAIN = "plain"
 
 
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+# Pure structural markup headings only (Markdown ATX + generic numbered outlines);
+# domain-specific heading/clause rules belong in external ContentSplitter plugins.
 _DOC_HEADING_RE = re.compile(
-    r"^(?:#{1,6}\s+.+|(?:ARTICLE|SECTION|CLAUSE|SCHEDULE|EXHIBIT)\s+[IVXLCDM\d]+[\.:\s].*|\d{1,2}\.\s+[A-Z][A-Za-z&/\-, ]{2,50}|第[一二三四五六七八九十百千万\d]+[条款章节].*)$",
-    re.IGNORECASE,
+    r"^(?:#{1,6}\s+\S.*|\d{1,3}(?:\.\d{1,3})*\.\s+\S.{0,75})$"
 )
-_INLINE_LEGAL_CLAUSE_RE = re.compile(
-    r"(?:\n\s*\n+"
-    r"|(?<=[.!?;:\")\]])\s+(?=(?:ARTICLE|SECTION|CLAUSE|SCHEDULE|EXHIBIT|ANNEX|APPENDIX)\s+[IVXLCDM\d]+\b)"
-    r"|(?<=[.!?;:\")\]])\s+(?=\d{1,2}\.\s+[A-Z][A-Za-z&/\-, ]{2,45}(?:\.|;|\s{2,}|\n))"
-    r"|\s{2,}(?=\d{1,2}\.\d{1,2}(?:\.\d+)?\.?\s+)"
-    r"|\s{2,}(?=\((?:[ivxlcdm]{1,4}|[a-z]|[A-Z]|\d{1,2})\)\s+[A-Z\"])"
-    r")"
+
+# Universal, domain- and language-agnostic boundary hierarchy (coarsest -> finest).
+DEFAULT_BOUNDARY_SEPARATORS: Tuple[str, ...] = (
+    "\n\n",
+    "\n",
+    "。",
+    "！",
+    "？",
+    "；",
+    ". ",
+    "! ",
+    "? ",
+    "; ",
+    "：",
+    ": ",
+    "，",
+    ", ",
+    " ",
 )
-_LEGAL_ABBREV = frozenset({
-    "inc", "ltd", "corp", "co", "llc", "llp", "no", "nos", "sec", "art", "cl", "par",
-    "etc", "vs", "v", "mr", "ms", "dr", "st", "u.s", "e.g", "i.e", "p.m", "a.m",
-    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
-})
 
 
-def _split_text_sentence_safe(text: str, max_chars: int) -> List[str]:
-    """Split oversized prose on clause/sentence/whitespace boundaries (never mid-word)."""
-    if len(text) <= max_chars:
-        return [text]
-    clause_cuts = sorted({
-        m.end()
-        for m in _INLINE_LEGAL_CLAUSE_RE.finditer(text)
-        if text[max(0, m.start() - 140):m.start()].rstrip()[-1:] in (".", "!", "?", ";", ":", ")", "\"", "]")
-    })
-    sent_cuts: List[int] = []
-    for m in re.finditer(r"[.?!;]\s+(?=[A-Z\"'(\d])|[。！？；]", text):
-        ep = m.start()
-        if text[ep] == ".":
-            tm = re.search(r"([A-Za-z.]+)$", text[max(0, ep - 12):ep])
-            if tm and (tm.group(1).lower() in _LEGAL_ABBREV or len(tm.group(1)) == 1):
-                continue
-            if ep > 0 and text[ep - 1].isdigit():
-                continue
-        sent_cuts.append(m.end())
+def recursive_boundary_spans(
+    text: str,
+    max_chars: int,
+    *,
+    min_ratio: float = 0.55,
+    separators: Tuple[str, ...] = DEFAULT_BOUNDARY_SEPARATORS,
+) -> List[Tuple[int, int]]:
+    """Compute exact ``(start, end)`` spans using pure recursive delimiter fallback.
 
-    out: List[str] = []
-    pos = 0
+    Tries coarser structural separators first within ``[pos + max_chars * min_ratio,
+    pos + max_chars]``. Never splits mid-word whenever any whitespace exists in the
+    window; contains zero domain keywords or language-specific abbreviation tables.
+    """
     n = len(text)
+    if n == 0:
+        return []
+    if max_chars <= 0 or n <= max_chars:
+        return [(0, n)]
+
+    spans: List[Tuple[int, int]] = []
+    pos = 0
     while pos < n:
         limit = min(n, pos + max_chars)
         if limit == n:
             end = n
         else:
-            min_cut = pos + int(max_chars * 0.55)
-            c1 = [x for x in clause_cuts if min_cut <= x <= limit]
-            if c1:
-                end = c1[-1]
-            else:
-                c2 = [x for x in sent_cuts if min_cut <= x <= limit]
-                if c2:
-                    end = c2[-1]
-                else:
-                    sp = text.rfind(" ", min_cut, limit)
-                    end = (sp + 1) if sp > pos else limit
-        seg = text[pos:end].strip()
+            min_cut = pos + int(max_chars * min_ratio)
+            end = -1
+            for sep in separators:
+                idx = text.rfind(sep, min_cut, limit)
+                if idx != -1:
+                    end = idx + len(sep)
+                    break
+            if end == -1:
+                # Wider word-boundary fallback so long unbroken sentences still avoid mid-word cuts
+                sp = text.rfind(" ", pos + 1, limit)
+                end = (sp + 1) if sp > pos else limit
+            # Consume contiguous horizontal spaces after a space-terminated cut so the
+            # next chunk never starts with stray indentation/padding.
+            while end < n and end > pos and text[end - 1] == " " and text[end] == " ":
+                end += 1
+        spans.append((pos, end))
+        pos = end
+    return spans
+
+
+def recursive_boundary_split(
+    text: str,
+    max_chars: int,
+    *,
+    min_ratio: float = 0.55,
+    separators: Tuple[str, ...] = DEFAULT_BOUNDARY_SEPARATORS,
+) -> List[str]:
+    """Split oversized prose on universal delimiter boundaries (never mid-word)."""
+    if len(text) <= max_chars:
+        return [text]
+    out: List[str] = []
+    for start, end in recursive_boundary_spans(
+        text, max_chars, min_ratio=min_ratio, separators=separators
+    ):
+        seg = text[start:end].strip()
         if seg:
             out.append(seg)
-        pos = end
     return out or [text]
 
 
@@ -126,6 +154,15 @@ def _pack_segments(segments: List[str], max_chars: int, joiner: str) -> List[Tup
 
 
 class PlainTextSplitter:
+    def __init__(
+        self,
+        *,
+        min_ratio: float = 0.55,
+        separators: Tuple[str, ...] = DEFAULT_BOUNDARY_SEPARATORS,
+    ) -> None:
+        self.min_ratio = min_ratio
+        self.separators = separators
+
     @property
     def kind_name(self) -> str:
         return ContentKind.PLAIN.value
@@ -142,10 +179,36 @@ class PlainTextSplitter:
             if len(p) <= max_chars:
                 expanded.append(p)
             else:
-                expanded.extend(_split_text_sentence_safe(p, max_chars))
+                expanded.extend(
+                    recursive_boundary_split(
+                        p,
+                        max_chars,
+                        min_ratio=self.min_ratio,
+                        separators=self.separators,
+                    )
+                )
         if len(expanded) <= 1:
             return [("", text)]
         return _pack_segments(expanded, max_chars, joiner="\n\n")
+
+
+class PassthroughSplitter:
+    """Zero-chunking pass-through for pre-chunked upstream units or whole-doc prefixes.
+
+    Never hijacks auto-detection (``can_handle`` returns ``False``); opt in via
+    ``unitize(..., content_kind=ContentKind.PASSTHROUGH)`` or by using it as a
+    registry fallback.
+    """
+
+    @property
+    def kind_name(self) -> str:
+        return ContentKind.PASSTHROUGH.value
+
+    def can_handle(self, text: str, source_uri: str = "") -> bool:
+        return False
+
+    def split(self, text: str, max_chars: int) -> List[Tuple[str, str]]:
+        return [("", text)]
 
 
 class JsonSplitter:
@@ -350,6 +413,8 @@ class PythonAstSplitter:
 
 
 class DocumentHeadingSplitter:
+    """Splits structured Markdown/outline documents on explicit line headings."""
+
     @property
     def kind_name(self) -> str:
         return ContentKind.DOCUMENT.value
@@ -358,33 +423,13 @@ class DocumentHeadingSplitter:
         if source_uri.lower().endswith((".md", ".rst")):
             return True
         lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
-        if sum(1 for ln in lines if _DOC_HEADING_RE.match(ln)) >= 2:
-            return True
-        # Also recognize space-collapsed legal filings (e.g. SEC/EDGAR contracts)
-        inline_hits = len(_INLINE_LEGAL_CLAUSE_RE.findall(text))
-        return inline_hits >= 3
+        return sum(1 for ln in lines if _DOC_HEADING_RE.match(ln)) >= 2
 
     def split(self, text: str, max_chars: int) -> List[Tuple[str, str]]:
         if len(text) <= max_chars:
             return [("", text)]
 
         lines = text.splitlines()
-        line_headings = sum(1 for ln in lines if _DOC_HEADING_RE.match(ln.strip()))
-        if line_headings < 2 and len(_INLINE_LEGAL_CLAUSE_RE.findall(text)) >= 3:
-            # Space-collapsed legal document: split on exact legal clause/sentence boundaries
-            pieces = _split_text_sentence_safe(text, max_chars)
-            chunks_inline: List[Tuple[str, str]] = []
-            active_hdr = ""
-            for piece in pieces:
-                hm = re.search(
-                    r"((?:ARTICLE|SECTION|CLAUSE)\s+[IVXLCDM\d]+[^\n.]{0,40}|\d{1,2}\.\s+[A-Z][A-Za-z&/\- ]{2,35})",
-                    piece[:320],
-                )
-                if hm:
-                    active_hdr = hm.group(1).strip()
-                chunks_inline.append((active_hdr, piece))
-            return chunks_inline or [("", text)]
-
         sections: List[Tuple[str, str]] = []
         cur_heading = ""
         cur_lines: List[str] = []
@@ -418,7 +463,7 @@ class DocumentHeadingSplitter:
                     if len(rp) <= inner_budget:
                         paras.append(rp)
                     else:
-                        paras.extend(_split_text_sentence_safe(rp, inner_budget))
+                        paras.extend(recursive_boundary_split(rp, inner_budget))
                 p_cur: List[str] = []
                 p_len = len(hdr) + 2
                 for p in paras:
@@ -502,6 +547,7 @@ class UnitizerRegistry:
         reg.register(CsvSplitter(bind_headers=cfg.bind_table_headers))
         reg.register(PythonAstSplitter())
         reg.register(DocumentHeadingSplitter())
+        reg.register(PassthroughSplitter())
         return reg
 
 

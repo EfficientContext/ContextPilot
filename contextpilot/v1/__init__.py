@@ -53,12 +53,14 @@ from .dispatch import (
 )
 from .engine import BatchOptimizeResponse, ContextPilotEngine, OnlineOptimizeResponse
 from .ingestion import (
+    DEFAULT_BOUNDARY_SEPARATORS,
     ContentKind,
     CsvSplitter,
     DocumentHeadingSplitter,
     JsonSplitter,
     MarkdownTableSplitter,
     MCPProtocolShield,
+    PassthroughSplitter,
     PlainTextSplitter,
     PythonAstSplitter,
     SemanticUnit,
@@ -67,6 +69,8 @@ from .ingestion import (
     UnitizationResult,
     UnitizerRegistry,
     canonical_json,
+    recursive_boundary_spans,
+    recursive_boundary_split,
 )
 from .storage import (
     ArtifactRecord,
@@ -124,7 +128,11 @@ __all__ = [
     "CsvSplitter",
     "PythonAstSplitter",
     "DocumentHeadingSplitter",
+    "PassthroughSplitter",
     "PlainTextSplitter",
+    "DEFAULT_BOUNDARY_SEPARATORS",
+    "recursive_boundary_spans",
+    "recursive_boundary_split",
     # Storage & Indexing
     "VersionedArtifactStore",
     "RedisArtifactStore",

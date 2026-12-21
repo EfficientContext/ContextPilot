@@ -2,11 +2,13 @@
 
 from .shield import MCPProtocolShield, ShieldResult, STATIC_SEARCH_TOOLS_SCHEMA, canonical_json
 from .unitizer import (
+    DEFAULT_BOUNDARY_SEPARATORS,
     ContentKind,
     CsvSplitter,
     DocumentHeadingSplitter,
     JsonSplitter,
     MarkdownTableSplitter,
+    PassthroughSplitter,
     PlainTextSplitter,
     PythonAstSplitter,
     SemanticUnit,
@@ -14,6 +16,8 @@ from .unitizer import (
     UnitizationResult,
     UnitizerRegistry,
     fingerprint_text,
+    recursive_boundary_spans,
+    recursive_boundary_split,
 )
 
 __all__ = [
@@ -22,6 +26,7 @@ __all__ = [
     "STATIC_SEARCH_TOOLS_SCHEMA",
     "canonical_json",
     "ContentKind",
+    "DEFAULT_BOUNDARY_SEPARATORS",
     "SemanticUnit",
     "UnitizationResult",
     "UnitizerRegistry",
@@ -31,6 +36,9 @@ __all__ = [
     "CsvSplitter",
     "PythonAstSplitter",
     "DocumentHeadingSplitter",
+    "PassthroughSplitter",
     "PlainTextSplitter",
     "fingerprint_text",
+    "recursive_boundary_spans",
+    "recursive_boundary_split",
 ]

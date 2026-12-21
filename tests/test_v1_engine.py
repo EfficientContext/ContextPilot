@@ -210,15 +210,15 @@ def test_unitizer_preserves_json_validity_table_headers_and_python_ast():
     for u in py_res.units:
         ast.parse(u.text)  # zero broken function bodies
 
-    # 3e. Legal clauses: shares same group_id for downstream atomic grouping
-    legal_doc = "\n\n".join(
+    # 3e. Structured heading document: shares same group_id for downstream atomic grouping
+    structured_doc = "\n\n".join(
         [
-            f"SECTION {i}. Confidentiality Obligation {i}\n"
+            f"## {i}. Confidentiality Obligation {i}\n"
             + ("The Receiving Party shall protect all Confidential Information. " * 6)
             for i in range(1, 7)
         ]
     )
-    doc_res = unitizer.unitize(legal_doc, source_uri="msa_001.txt", group_id="matter-42")
+    doc_res = unitizer.unitize(structured_doc, source_uri="msa_001.md", group_id="matter-42")
     assert doc_res.detected_kind == ContentKind.DOCUMENT
     assert all(u.group_id == "matter-42" for u in doc_res.units)
 
@@ -815,21 +815,53 @@ def test_smallest_child_first_dfs_dominates_on_lazy_lcp_caches():
     assert small_first_hits > large_first_hits
 
 
-def test_legal_space_collapsed_document_unitizer_zero_mid_word_splits():
-    """Space-collapsed SEC/EDGAR contracts must split on clause/sentence bounds, never mid-word."""
-    contract = (
+def test_generic_recursive_boundary_splitter_zero_mid_word_and_passthrough():
+    """Core unitizer splits arbitrary prose without domain regexes and supports passthrough."""
+    from contextpilot.v1 import recursive_boundary_spans
+
+    # Space-collapsed English prose (no Markdown headings, decimals like 10.4, long clauses)
+    en_prose = (
         "1. DEFINITIONS AND INTERPRETATION. The parties agree to these terms, including Inc. and Ltd. entities. "
-        "    1.1 Confidentiality means all non-public technical specifications and commercial agreements provided herein. "
-        "    1.2 Authorised Persons include employees and legal counsel bound by written obligations. "
-        "    2. LIMITATION OF LIABILITY. Neither party shall be liable for indirect or consequential damages arising under Section 10.4. "
-        "    2.1 Each Party shall indemnify the other against third-party intellectual property infringement claims. "
-        "    3. GOVERNING LAW. This Agreement shall be governed by and construed in accordance with the laws of Delaware."
+        "1.1 Confidentiality means all non-public technical specifications and commercial agreements provided herein. "
+        "1.2 Authorised Persons include employees and advisors bound by written obligations under version 10.4. "
+        "2. LIMITATION OF LIABILITY. Neither party shall be liable for indirect or consequential damages arising hereunder. "
+        "2.1 Each party shall indemnify the other against third-party intellectual property infringement claims. "
+        "3. GOVERNING LAW. This agreement shall be governed by and construed in accordance with applicable law."
     )
     unitizer = StructuredUnitizer(UnitizerConfig(max_unit_chars=260))
-    res = unitizer.unitize(contract, source_uri="cuad_010.txt")
-    assert res.detected_kind == ContentKind.DOCUMENT
+    res = unitizer.unitize(en_prose, source_uri="unstructured_010.txt")
+    assert res.detected_kind == ContentKind.PLAIN
     assert len(res.units) >= 2
-    for u in res.units:
-        # Must end cleanly on punctuation (never sliced mid-word like 'regulatio|ns')
-        assert u.text.rstrip()[-1] in ".!?;:)\"]"
-    assert any("LIMITATION OF LIABILITY" in u.header_prefix or "LIMITATION OF LIABILITY" in u.text for u in res.units)
+
+    # Verify exact spans reconstruct the full text with ZERO mid-word cuts
+    spans = recursive_boundary_spans(en_prose, max_chars=260)
+    assert "".join(en_prose[s:e] for s, e in spans) == en_prose
+    for s, e in spans[:-1]:
+        assert not (en_prose[e - 1].isalnum() and en_prose[e].isalnum()), (
+            f"Mid-word split at {e}: ...{en_prose[e-10:e]}|{en_prose[e:e+10]}..."
+        )
+    # Decimals (10.4) have no trailing space, so '. ' separator never splits them
+    assert any("10.4" in u.text for u in res.units)
+
+    # CJK prose with no spaces splits cleanly on CJK sentence/clause punctuation
+    cjk_prose = (
+        "第一段介绍了系统的整体架构设计与缓存复用机制，强调前缀稳定性的重要性。"
+        "第二段说明了在不同推理后端下前缀索引如何保持低延迟与有界内存占用。"
+        "第三段给出了批量调度与在线路由的统一接口约束，确保各模块可以独立替换。"
+    )
+    cjk_res = unitizer.unitize(cjk_prose, source_uri="spec_zh.txt", max_unit_chars=45)
+    assert cjk_res.detected_kind == ContentKind.PLAIN
+    assert len(cjk_res.units) >= 3
+    for u in cjk_res.units:
+        assert u.text[-1] in "。，；！？"
+
+    # PassthroughSplitter preserves whole document verbatim regardless of max_unit_chars
+    pt_res = unitizer.unitize(
+        en_prose,
+        source_uri="whole_doc.txt",
+        content_kind=ContentKind.PASSTHROUGH,
+        max_unit_chars=100,
+    )
+    assert pt_res.detected_kind == ContentKind.PASSTHROUGH
+    assert len(pt_res.units) == 1
+    assert pt_res.units[0].text == en_prose

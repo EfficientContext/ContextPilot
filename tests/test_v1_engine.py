@@ -445,7 +445,8 @@ def test_anthropic_tree_breakpoints_and_flash_model_policy_bypass():
     assert 3 in bps[0] and 1 in bps[0]
     assert 1 in bps[2] and 4 not in bps[2]  # never wastes write surcharge on unique tail
 
-    # End-to-end Engine: DeepSeek V4.1 Flash MUST bypass chunk reordering by policy
+    # End-to-end Engine: custom policy with allow_chunk_reorder=False MUST bypass reordering,
+    # while DeepSeek V4.1 Flash reorders via deepseek_chat without dangling `#1 > #2` hints.
     docs_batch = [
         ["unique_a", "shared_1", "shared_2"],
         ["unique_b", "shared_2", "shared_1"],
@@ -453,10 +454,24 @@ def test_anthropic_tree_breakpoints_and_flash_model_policy_bypass():
     ]
     queries = ["q1", "q2", "q3"]
 
-    with ContextPilotEngine(CP1Config.for_embedded()) as engine:
+    strict_profile = ModelPolicyProfile(
+        name="strict-order-model",
+        provider="deepseek_chat",
+        allow_chunk_reorder=False,
+    )
+    cfg = CP1Config(custom_profiles=(strict_profile,))
+    with ContextPilotEngine(cfg) as engine:
+        bypass_res = engine.optimize_batch(docs_batch, queries, model="strict-order-model")
+        assert bypass_res.policy_bypassed is True
+        assert all(not it.was_reordered for b in bypass_res.buckets for it in b.items)
+
         flash_res = engine.optimize_batch(docs_batch, queries, model="deepseek-v4.1-flash")
-        assert flash_res.policy_bypassed is True
-        assert all(not it.was_reordered for b in flash_res.buckets for it in b.items)
+        assert flash_res.policy_bypassed is False
+        assert flash_res.schedule is not None
+        assert flash_res.schedule.estimated_prefix_overlap == pytest.approx(4 / 9, abs=1e-3)
+        flash_item = flash_res.buckets[0].items[0]
+        assert flash_item.provider == "deepseek_chat"
+        assert "Relevance order" not in flash_item.payload["messages"][-1]["content"]
 
         astra_res = engine.optimize_batch(docs_batch, queries, model="gpt-6.3-astra")
         assert astra_res.policy_bypassed is False
@@ -677,3 +692,48 @@ def test_pluggable_wire_compiler_splitter_partitioner_and_json_presets(tmp_path:
         assert b_res.buckets[0].prompt_cache_key == "gem-serial"
         assert b_res.buckets[0].items[0].provider == "gemini_context_cache"
         assert "cached_content_key" in b_res.buckets[0].items[0].payload
+
+
+def test_openai_chat_compiler_never_emits_dangling_ordinal_hints():
+    """Flat single-message chat completions must not emit unanchored `#1 > #2` hints."""
+    from contextpilot.v1.dispatch.wire import OpenAIChatCompiler
+
+    compiler = OpenAIChatCompiler("deepseek_chat")
+    orig = ["=== [CHUNK c001] === alpha", "=== [CHUNK c002] === beta"]
+    reord = [orig[1], orig[0]]
+
+    # Default if_reordered on unnumbered docs MUST suppress dangling `#2 > #1`
+    payload, was_reordered = compiler.compile_request(
+        reordered_docs=reord,
+        original_docs=orig,
+        query="Extract clause",
+        model_name="deepseek-v4-pro",
+        include_relevance_hint="if_reordered",
+    )
+    assert was_reordered is True
+    user_text = payload["messages"][-1]["content"]
+    assert "Relevance order" not in user_text
+    assert user_text.endswith("Question: Extract clause")
+
+    # Explicit "always" MUST attach prefix-stable [#1]/[#2] anchors so hints resolve
+    payload_a, _ = compiler.compile_request(
+        reordered_docs=reord,
+        original_docs=orig,
+        query="Q1",
+        model_name="deepseek-v4-pro",
+        include_relevance_hint="always",
+    )
+    payload_b, _ = compiler.compile_request(
+        reordered_docs=[orig[1], "=== [CHUNK c003] === gamma"],
+        original_docs=["=== [CHUNK c003] === gamma", orig[1]],
+        query="Q2",
+        model_name="deepseek-v4-pro",
+        include_relevance_hint="always",
+    )
+    txt_a = payload_a["messages"][-1]["content"]
+    txt_b = payload_b["messages"][-1]["content"]
+    assert "[#1]\n=== [CHUNK c002] === beta" in txt_a
+    assert "Relevance order (1-based): #2 > #1" in txt_a
+    # Shared prefix through [#1] stays byte-identical across queries
+    prefix = "[#1]\n=== [CHUNK c002] === beta\n\n"
+    assert txt_a.startswith(prefix) and txt_b.startswith(prefix)

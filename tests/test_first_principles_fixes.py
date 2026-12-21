@@ -59,6 +59,26 @@ class TestCloudSegmentedFraming:
         assert blocks[1]["cache_control"] == {"type": "ephemeral"}
         assert blocks[2]["text"] == "Question: Q"
 
+    def test_deepseek_chat_suppresses_dangling_hint_unless_anchored(self):
+        orig = ["chunk A", "chunk B"]
+        reordered = ["chunk B", "chunk A"]
+        msgs = build_cloud_messages(
+            reordered, orig, "Find clause", cloud_format="deepseek_chat"
+        )
+        assert len(msgs) == 1 and msgs[0]["role"] == "user"
+        assert "Relevance order" not in msgs[0]["content"]
+        assert msgs[0]["content"].endswith("Question: Find clause")
+
+        anchored = build_cloud_messages(
+            reordered,
+            orig,
+            "Find clause",
+            cloud_format="deepseek_chat",
+            include_relevance_hint="always",
+        )
+        assert "[#1]\nchunk B" in anchored[0]["content"]
+        assert "Relevance order (1-based): #2 > #1" in anchored[0]["content"]
+
     def test_openai_adapter_responses_api_and_usage_parsing(self):
         adapter = OpenAIAdapter(use_responses_api=True, prompt_cache_key="eval-k1")
         assert adapter.get_target_path() == "/v1/responses"

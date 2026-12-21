@@ -9,6 +9,9 @@ ContextPilot to an existing program with just two lines:
 """
 
 from typing import List, Optional, Tuple, Dict, Any
+import re
+
+_CLOUD_ORDINAL_ANCHOR_RE = re.compile(r"^\s*(?:\[#?\d+\]|#\d+\b)")
 
 # ---------------------------------------------------------------------------
 # Module-level singleton
@@ -62,6 +65,30 @@ def build_cloud_messages(
             when order is unchanged), ``"always"``, or ``"never"``.
     """
     was_reordered = list(reordered_docs) != list(original_docs)
+    if cloud_format in ("openai_chat", "deepseek_chat"):
+        rendered_docs = list(reordered_docs)
+        has_anchors = bool(rendered_docs) and all(
+            _CLOUD_ORDINAL_ANCHOR_RE.match(d) is not None for d in rendered_docs
+        )
+        if include_relevance_hint == "always" and rendered_docs:
+            if not has_anchors:
+                rendered_docs = [f"[#{i + 1}]\n{d}" for i, d in enumerate(rendered_docs)]
+            pos = {doc: i + 1 for i, doc in enumerate(reordered_docs)}
+            ranking = " > ".join(f"#{pos[doc]}" for doc in original_docs if doc in pos)
+            user_content = f"Relevance order (1-based): {ranking}\n\nQuestion: {query}"
+        elif include_relevance_hint == "if_reordered" and was_reordered and has_anchors:
+            pos = {doc: i + 1 for i, doc in enumerate(reordered_docs)}
+            ranking = " > ".join(f"#{pos[doc]}" for doc in original_docs if doc in pos)
+            user_content = f"Relevance order (1-based): {ranking}\n\nQuestion: {query}"
+        else:
+            user_content = f"Question: {query}"
+        messages: List[Dict[str, Any]] = []
+        if system_instruction:
+            messages.append({"role": "system", "content": system_instruction})
+        joined = ("\n\n".join(rendered_docs) + "\n\n" + user_content) if rendered_docs else user_content
+        messages.append({"role": "user", "content": joined})
+        return messages
+
     add_hint = (
         include_relevance_hint == "always"
         or (include_relevance_hint == "if_reordered" and was_reordered)

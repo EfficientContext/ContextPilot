@@ -72,8 +72,8 @@ DEFAULT_MODEL_PROFILES: Dict[str, ModelPolicyProfile] = {
     "deepseek-v4.1-flash": ModelPolicyProfile(
         name="deepseek-v4.1-flash",
         provider="deepseek_chat",
-        allow_chunk_reorder=False,
-        min_shared_tokens=4096,
+        allow_chunk_reorder=True,
+        min_shared_tokens=1024,
         input_uncached_per_m=0.034,
         cache_read_per_m=0.013,
         cache_write_surcharge_per_m=0.00,
@@ -99,7 +99,7 @@ def build_default_policy_registry(
         lambda m: ModelPolicyProfile(
             name=m,
             provider="deepseek_chat",
-            allow_chunk_reorder=False,
+            allow_chunk_reorder=True,
             input_uncached_per_m=0.034,
             cache_read_per_m=0.013,
             output_per_m=0.55,

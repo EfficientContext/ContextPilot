@@ -2,7 +2,25 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_ORDINAL_ANCHOR_RE = re.compile(r"^\s*(?:\[#?\d+\]|#\d+\b)")
+
+
+def docs_have_ordinal_anchors(docs: Sequence[str]) -> bool:
+    """Return True if every document carries a leading ordinal anchor (e.g. ``[#1]`` or ``[1]``)."""
+    return bool(docs) and all(_ORDINAL_ANCHOR_RE.match(d) is not None for d in docs)
+
+
+def number_docs_prefix_stable(docs: Sequence[str]) -> List[str]:
+    """Attach 1-based positional anchors without breaking shared-prefix byte identity.
+
+    Because position ``i`` depends only on the leading prefix up to ``i``, any
+    two requests sharing ``reordered_docs[:k]`` remain byte-identical through
+    chunk ``k``.
+    """
+    return [f"[#{i + 1}]\n{d}" for i, d in enumerate(docs)]
 
 
 def build_user_tail(
@@ -99,13 +117,35 @@ class OpenAIChatCompiler:
         cache_breakpoints: Sequence[int] = (),
         include_relevance_hint: str = "if_reordered",
     ) -> Tuple[Dict[str, Any], bool]:
-        user_tail, was_reordered = build_user_tail(
-            reordered_docs, original_docs, query, include_relevance_hint
-        )
+        # In flattened chat completions all chunks are concatenated into a single
+        # user string without discrete message slots. Never emit dangling `#i`
+        # positional hints unless every chunk carries a matching ordinal anchor:
+        # - "never": omit hint and keep chunk text untouched
+        # - "if_reordered": emit hint only if chunks already have ordinal anchors
+        # - "always": attach prefix-stable `[#i]` anchors when absent so hints resolve
+        rendered_docs = list(reordered_docs)
+        has_anchors = docs_have_ordinal_anchors(rendered_docs)
+        was_reordered = list(reordered_docs) != list(original_docs)
+        if include_relevance_hint == "always" and rendered_docs and not has_anchors:
+            rendered_docs = number_docs_prefix_stable(rendered_docs)
+            orig_map = dict(zip(reordered_docs, rendered_docs))
+            original_for_tail = [orig_map.get(d, d) for d in original_docs]
+            user_tail, _ = build_user_tail(
+                rendered_docs, original_for_tail, query, "always"
+            )
+        else:
+            effective_hint = (
+                "never"
+                if (include_relevance_hint == "if_reordered" and not has_anchors)
+                else include_relevance_hint
+            )
+            user_tail, _ = build_user_tail(
+                rendered_docs, original_docs, query, effective_hint
+            )
         msgs: List[Dict[str, Any]] = []
         if system_instruction:
             msgs.append({"role": "system", "content": system_instruction})
-        joined = ("\n\n".join(reordered_docs) + "\n\n" + user_tail) if reordered_docs else user_tail
+        joined = ("\n\n".join(rendered_docs) + "\n\n" + user_tail) if rendered_docs else user_tail
         msgs.append({"role": "user", "content": joined})
         payload: Dict[str, Any] = {"model": model_name, "messages": msgs}
         if tools:

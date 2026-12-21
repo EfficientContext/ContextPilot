@@ -37,3 +37,5 @@ evaluation/sandbox/cache/
 *.err
 *.out
 build-temp-*/
+.venv/
+.pytest_cache/

@@ -30,6 +30,68 @@ def _get_pilot():
 # Prompt helpers (internal)
 # ---------------------------------------------------------------------------
 
+def build_cloud_messages(
+    reordered_docs: List[str],
+    original_docs: List[str],
+    query: str,
+    *,
+    system_instruction: Optional[str] = None,
+    cloud_format: str = "openai_responses",
+    include_relevance_hint: str = "if_reordered",
+) -> List[Dict[str, Any]]:
+    """Build cloud-cache-friendly segmented messages.
+
+    Places each document in its own discrete message/block so commercial cloud
+    APIs can match prefixes on chunk boundaries, and places dynamic content
+    (conditional relevance mapping + user query) strictly in the trailing
+    ``user`` message so the shared prefix stays immutable.
+
+    Args:
+        reordered_docs: Reordered document texts.
+        original_docs: Original retriever-ordered document texts.
+        query: User question string.
+        system_instruction: Optional static system instruction (included as
+            leading system message when ``cloud_format == "openai_segmented"``;
+            for ``"openai_responses"``, pass ``instructions=system_instruction``
+            at the top-level request parameter).
+        cloud_format: ``"openai_responses"`` (per-chunk ``developer`` items),
+            ``"openai_segmented"`` (optional ``system`` + per-chunk ``developer``),
+            or ``"anthropic"`` (single user message with per-chunk text blocks
+            and ephemeral cache_control breakpoint on the final document block).
+        include_relevance_hint: ``"if_reordered"`` (default — zero token overhead
+            when order is unchanged), ``"always"``, or ``"never"``.
+    """
+    was_reordered = list(reordered_docs) != list(original_docs)
+    add_hint = (
+        include_relevance_hint == "always"
+        or (include_relevance_hint == "if_reordered" and was_reordered)
+    )
+    if add_hint and reordered_docs:
+        pos = {doc: i + 1 for i, doc in enumerate(reordered_docs)}
+        ranking = " > ".join(f"#{pos[doc]}" for doc in original_docs if doc in pos)
+        user_content = f"Relevance order (1-based): {ranking}\n\nQuestion: {query}"
+    else:
+        user_content = f"Question: {query}"
+
+    if cloud_format == "anthropic":
+        blocks: List[Dict[str, Any]] = []
+        for idx, doc in enumerate(reordered_docs):
+            blk: Dict[str, Any] = {"type": "text", "text": doc}
+            if idx == len(reordered_docs) - 1:
+                blk["cache_control"] = {"type": "ephemeral"}
+            blocks.append(blk)
+        blocks.append({"type": "text", "text": user_content})
+        return [{"role": "user", "content": blocks}]
+
+    messages: List[Dict[str, Any]] = []
+    if system_instruction and cloud_format == "openai_segmented":
+        messages.append({"role": "system", "content": system_instruction})
+    for doc in reordered_docs:
+        messages.append({"role": "developer", "content": doc})
+    messages.append({"role": "user", "content": user_content})
+    return messages
+
+
 def _build_system_prompt(
     reordered_docs: List[str],
     original_docs: List[str],
@@ -70,45 +132,23 @@ def optimize(
     *,
     conversation_id: Optional[str] = None,
     system_instruction: Optional[str] = None,
-) -> List[Dict[str, str]]:
-    """Optimize context ordering and return ready-to-use OpenAI messages.
-
-    Takes your retrieved documents and query, reorders documents for
-    maximum KV-cache prefix sharing, and returns a ``messages`` list
-    that can be passed directly to ``client.chat.completions.create()``.
-
-    Example::
-
-        import contextpilot as cp
-        messages = cp.optimize(docs, query)
-        response = client.chat.completions.create(
-            model="Qwen/Qwen3-4B", messages=messages
-        )
-
-    Args:
-        docs: List of document strings (from RAG retrieval, Mem0, etc.).
-        query: The user question.
-        conversation_id: Optional key for multi-turn deduplication.
-            Pass a unique ID (e.g. ``user_id`` or ``session_id``) to
-            enable cross-turn deduplication.
-        system_instruction: Optional extra instruction prepended to the
-            system message (e.g. ``"Answer in Chinese."``).
-
-    Returns:
-        A list of message dicts (``role`` / ``content``) ready for the
-        OpenAI chat completions API.
-    """
+    cloud_format: Optional[str] = None,
+    group_of: Optional[Dict[str, Any]] = None,
+    include_relevance_hint: str = "if_reordered",
+    token_lens: Optional[Dict[str, int]] = None,
+) -> List[Dict[str, Any]]:
+    """Optimize context ordering and return ready-to-use LLM messages."""
     pilot = _get_pilot()
-    reordered, _indices = pilot.reorder(docs, conversation_id=conversation_id)
-    reordered_docs = reordered[0]  # single context → first element
-
-    system_content = _build_system_prompt(
-        reordered_docs, docs, system_instruction
+    return pilot.optimize(
+        docs,
+        query,
+        conversation_id=conversation_id,
+        system_instruction=system_instruction,
+        cloud_format=cloud_format,
+        group_of=group_of,
+        include_relevance_hint=include_relevance_hint,
+        token_lens=token_lens,
     )
-    return [
-        {"role": "system", "content": system_content},
-        {"role": "user", "content": query},
-    ]
 
 
 def optimize_batch(
@@ -116,30 +156,55 @@ def optimize_batch(
     all_queries: List[str],
     *,
     system_instruction: Optional[str] = None,
-) -> Tuple[List[List[Dict[str, str]]], List[int]]:
-    """Batch-optimize contexts and return messages in scheduled order.
+    cloud_format: Optional[str] = None,
+    group_of: Optional[Dict[str, Any]] = None,
+    include_relevance_hint: str = "if_reordered",
+    token_lens: Optional[Dict[str, int]] = None,
+) -> Tuple[List[List[Dict[str, Any]]], List[int]]:
+    """Batch-optimize contexts and return messages in DFS pre-order schedule."""
+    if len(all_docs) != len(all_queries):
+        raise ValueError(
+            f"all_docs ({len(all_docs)}) and all_queries "
+            f"({len(all_queries)}) must have the same length."
+        )
 
-    Globally reorders all contexts and determines the optimal execution
-    order for maximum prefix sharing across the batch.
+    from .server.live_index import ContextPilot
+    pilot = ContextPilot(use_gpu=False)
+    return pilot.optimize_batch(
+        all_docs,
+        all_queries,
+        system_instruction=system_instruction,
+        cloud_format=cloud_format,
+        group_of=group_of,
+        include_relevance_hint=include_relevance_hint,
+        token_lens=token_lens,
+    )
 
-    Example::
 
-        import contextpilot as cp
-        messages_batch, order = cp.optimize_batch(all_docs, all_queries)
-        for messages, orig_idx in zip(messages_batch, order):
-            resp = client.chat.completions.create(
-                model="Qwen/Qwen3-4B", messages=messages
-            )
+def optimize_batch_partitioned(
+    all_docs: List[List[str]],
+    all_queries: List[str],
+    *,
+    num_workers: int = 4,
+    base_cache_key: Optional[str] = None,
+    system_instruction: Optional[str] = None,
+    cloud_format: str = "openai_responses",
+    group_of: Optional[Dict[str, Any]] = None,
+    include_relevance_hint: str = "if_reordered",
+    token_lens: Optional[Dict[str, int]] = None,
+) -> List[Dict[str, Any]]:
+    """Batch-optimize contexts and partition whole root subtrees across workers.
 
-    Args:
-        all_docs: ``List[List[str]]`` — documents for each query.
-        all_queries: ``List[str]`` — one query per entry in *all_docs*.
-        system_instruction: Optional extra instruction prepended to every
-            system message.
+    Combines hierarchical prefix clustering + prefix-trie DFS pre-order +
+    LPT subtree-partitioned concurrency (inter-subtree parallel, intra-subtree
+    serial) with per-worker ``prompt_cache_key`` isolation.
 
     Returns:
-        ``(messages_batch, original_indices)`` where *messages_batch[i]*
-        corresponds to the original query at ``all_queries[original_indices[i]]``.
+        List of worker bucket dicts, each containing:
+        - ``worker_id``: int
+        - ``prompt_cache_key``: Optional[str]
+        - ``items``: List of ``{"original_index": int, "messages": list}`` in
+          strict serial execution order for that worker.
     """
     if len(all_docs) != len(all_queries):
         raise ValueError(
@@ -147,20 +212,39 @@ def optimize_batch(
             f"({len(all_queries)}) must have the same length."
         )
 
-    # Use a fresh instance for batch mode to avoid cross-contamination
-    # with the singleton used by optimize() (which tracks conversation state).
+    from .context_ordering.inter_scheduler import (
+        InterContextScheduler,
+        partition_subtrees_for_workers,
+    )
     from .server.live_index import ContextPilot
+
     pilot = ContextPilot(use_gpu=False)
-    reordered_contexts, order = pilot.reorder(all_docs)
+    reordered_contexts, order = pilot.reorder(
+        all_docs, group_of=group_of, token_lens=token_lens
+    )
+    # Build exact prefix trie over reordered_contexts (already indexed in scheduled order)
+    _, subtrees = InterContextScheduler._build_prefix_trie_dfs(reordered_contexts)
+    raw_buckets = partition_subtrees_for_workers(
+        subtrees, num_workers=num_workers, base_cache_key=base_cache_key
+    )
 
-    messages_batch = []
-    for ctx, orig_idx in zip(reordered_contexts, order):
-        system_content = _build_system_prompt(
-            ctx, all_docs[orig_idx], system_instruction
-        )
-        messages_batch.append([
-            {"role": "system", "content": system_content},
-            {"role": "user", "content": all_queries[orig_idx]},
-        ])
-
-    return messages_batch, order
+    out_buckets: List[Dict[str, Any]] = []
+    for rb in raw_buckets:
+        items = []
+        for sched_pos in rb["indices"]:
+            orig_idx = order[sched_pos]
+            msgs = build_cloud_messages(
+                reordered_contexts[sched_pos],
+                all_docs[orig_idx],
+                all_queries[orig_idx],
+                system_instruction=system_instruction,
+                cloud_format=cloud_format,
+                include_relevance_hint=include_relevance_hint,
+            )
+            items.append({"original_index": orig_idx, "messages": msgs})
+        out_buckets.append({
+            "worker_id": rb["worker_id"],
+            "prompt_cache_key": rb["prompt_cache_key"],
+            "items": items,
+        })
+    return out_buckets

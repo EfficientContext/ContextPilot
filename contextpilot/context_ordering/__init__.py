@@ -19,12 +19,25 @@ The module is organized into two main components:
 from .intra_ordering import IntraContextOrderer
 
 # Inter-context ordering (between contexts using tree-based approach)
-from .inter_scheduler import InterContextScheduler
+from .inter_scheduler import InterContextScheduler, partition_subtrees_for_workers
+
+# Generic structural atomic grouping
+from .atomic_grouping import (
+    pack_atomic_groups,
+    pack_batch_atomic_groups,
+    unpack_atomic_groups,
+)
 
 __all__ = [
     # Intra-context ordering (within contexts)
     'IntraContextOrderer',
-    
+
     # Inter-context ordering (between contexts)
     'InterContextScheduler',
+    'partition_subtrees_for_workers',
+
+    # Generic structural atomic grouping
+    'pack_atomic_groups',
+    'pack_batch_atomic_groups',
+    'unpack_atomic_groups',
 ]

@@ -50,9 +50,13 @@ _LAZY_EXPORTS = {
     "dedup_chat_completions": ".dedup",
     "dedup_responses_api": ".dedup",
     "DedupResult": ".dedup",
+    "ExactChunkDeduplicator": ".dedup",
     # Convenience functions
     "optimize": ".api",
     "optimize_batch": ".api",
+    "optimize_batch_partitioned": ".api",
+    "build_cloud_messages": ".api",
+    "partition_subtrees_for_workers": ".context_ordering",
     # Multimodal (image / video-frame blocks)
     "ImageBlock": ".multimodal",
     "optimize_multimodal": ".multimodal",

@@ -216,7 +216,11 @@ class ContextPilot(ContextIndex):
     _DEFAULT_CONVERSATION = "_default"
 
     def reorder(self, contexts, initial_tokens_per_context: int = 0,
-                conversation_id: Optional[str] = None):
+                conversation_id: Optional[str] = None,
+                *,
+                group_of: Optional[Dict[Any, Any]] = None,
+                intra_group_sort_key=None,
+                token_lens: Optional[Dict[Any, int]] = None):
         """Reorder contexts for optimal KV-cache prefix sharing.
 
         This is the primary user-facing method.  It handles both the
@@ -235,6 +239,14 @@ class ContextPilot(ContextIndex):
                 single-conversation callers can omit it.  For
                 multi-user / multi-session scenarios, pass a unique
                 key (e.g. ``user_id`` or ``session_id``).
+            group_of: Optional structural grouping map (element -> group_id).
+                When provided, elements sharing a group_id are packed into
+                indivisible atomic super-nodes before prefix reordering and
+                unpacked afterward, preserving intra-group contiguity.
+            intra_group_sort_key: Optional sort key applied inside each atomic
+                group when ``group_of`` is supplied.
+            token_lens: Optional map of element -> token count used to weight
+                continuous prefix length during prefix-first hierarchical search.
 
         Returns:
             A tuple ``(reordered_contexts, original_indices)`` where
@@ -249,8 +261,37 @@ class ContextPilot(ContextIndex):
         if contexts and not isinstance(contexts[0], list):
             contexts = [contexts]
 
-        result = self.build_incremental(contexts, initial_tokens_per_context)
+        super_to_members = None
+        work_contexts = contexts
+        if group_of:
+            from ..context_ordering.atomic_grouping import (
+                pack_batch_atomic_groups,
+                unpack_atomic_groups,
+            )
+            work_contexts, super_to_members = pack_batch_atomic_groups(
+                contexts, group_of, intra_group_sort_key=intra_group_sort_key
+            )
+
+        if token_lens:
+            self._active_token_lens = dict(token_lens)
+            if super_to_members:
+                for sid, members in super_to_members.items():
+                    self._active_token_lens[sid] = sum(
+                        token_lens.get(m, 1) for m in members
+                    )
+        else:
+            self._active_token_lens = None
+
+        try:
+            result = self.build_incremental(work_contexts, initial_tokens_per_context)
+        finally:
+            self._active_token_lens = None
+
         reordered = result["reordered_contexts"]
+        if super_to_members is not None:
+            reordered = [
+                unpack_atomic_groups(ctx, super_to_members) for ctx in reordered
+            ]
 
         # Register docs with conversation tracker for future deduplication
         cid = conversation_id or self._DEFAULT_CONVERSATION
@@ -282,20 +323,12 @@ class ContextPilot(ContextIndex):
         *,
         conversation_id: Optional[str] = None,
         system_instruction: Optional[str] = None,
-    ) -> List[Dict[str, str]]:
-        """Reorder documents and return ready-to-use OpenAI messages.
-
-        A convenience wrapper around :meth:`reorder` that also handles
-        prompt assembly so callers don't have to build the messages
-        themselves.
-
-        Example::
-
-            cp_live = cp.ContextPilot(use_gpu=False)
-            messages = cp_live.optimize(docs, query)
-            response = client.chat.completions.create(
-                model="Qwen/Qwen3-4B", messages=messages
-            )
+        cloud_format: Optional[str] = None,
+        group_of: Optional[Dict[str, Any]] = None,
+        include_relevance_hint: str = "if_reordered",
+        token_lens: Optional[Dict[str, int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Reorder documents and return ready-to-use LLM messages.
 
         Args:
             docs: List of document strings (from RAG retrieval, Mem0, etc.).
@@ -303,17 +336,37 @@ class ContextPilot(ContextIndex):
             conversation_id: Optional key for multi-turn deduplication.
             system_instruction: Optional extra instruction prepended to the
                 system message.
-
-        Returns:
-            A list of message dicts (``role`` / ``content``) ready for
-            the OpenAI chat completions API.
+            cloud_format: Optional cloud prompt framing mode:
+                - ``None`` (default): legacy single system message (backwards-compatible).
+                - ``"openai_responses"`` / ``"openai_segmented"``: per-chunk
+                  ``role="developer"`` messages with dynamic relevance hint
+                  strictly in the trailing ``user`` message (unlocks OpenAI
+                  prompt caching).
+                - ``"anthropic"``: per-chunk blocks with ephemeral cache breakpoints.
+            group_of: Optional structural grouping map (doc -> group_id) for
+                atomic group reordering.
+            include_relevance_hint: ``"if_reordered"`` (default for cloud formats),
+                ``"always"``, or ``"never"``.
+            token_lens: Optional doc -> token count weights for prefix-first search.
         """
-        from ..api import _build_system_prompt
+        from ..api import _build_system_prompt, build_cloud_messages
 
         reordered, _indices = self.reorder(
-            docs, conversation_id=conversation_id
+            docs,
+            conversation_id=conversation_id,
+            group_of=group_of,
+            token_lens=token_lens,
         )
         reordered_docs = reordered[0]
+        if cloud_format is not None:
+            return build_cloud_messages(
+                reordered_docs,
+                docs,
+                query,
+                system_instruction=system_instruction,
+                cloud_format=cloud_format,
+                include_relevance_hint=include_relevance_hint,
+            )
         system_content = _build_system_prompt(
             reordered_docs, docs, system_instruction
         )
@@ -328,23 +381,13 @@ class ContextPilot(ContextIndex):
         all_queries: List[str],
         *,
         system_instruction: Optional[str] = None,
-    ) -> Tuple[List[List[Dict[str, str]]], List[int]]:
-        """Batch-optimize contexts and return messages in scheduled order.
-
-        Globally reorders all contexts and determines the optimal execution
-        order for maximum prefix sharing across the batch.
-
-        Args:
-            all_docs: ``List[List[str]]`` — documents for each query.
-            all_queries: ``List[str]`` — one query per entry in *all_docs*.
-            system_instruction: Optional extra instruction prepended to every
-                system message.
-
-        Returns:
-            ``(messages_batch, original_indices)`` where *messages_batch[i]*
-            corresponds to ``all_queries[original_indices[i]]``.
-        """
-        from ..api import _build_system_prompt
+        cloud_format: Optional[str] = None,
+        group_of: Optional[Dict[str, Any]] = None,
+        include_relevance_hint: str = "if_reordered",
+        token_lens: Optional[Dict[str, int]] = None,
+    ) -> Tuple[List[List[Dict[str, Any]]], List[int]]:
+        """Batch-optimize contexts and return messages in DFS pre-order schedule."""
+        from ..api import _build_system_prompt, build_cloud_messages
 
         if len(all_docs) != len(all_queries):
             raise ValueError(
@@ -352,17 +395,31 @@ class ContextPilot(ContextIndex):
                 f"({len(all_queries)}) must have the same length."
             )
 
-        reordered_contexts, order = self.reorder(all_docs)
+        reordered_contexts, order = self.reorder(
+            all_docs, group_of=group_of, token_lens=token_lens
+        )
 
         messages_batch = []
         for ctx, orig_idx in zip(reordered_contexts, order):
-            system_content = _build_system_prompt(
-                ctx, all_docs[orig_idx], system_instruction
-            )
-            messages_batch.append([
-                {"role": "system", "content": system_content},
-                {"role": "user", "content": all_queries[orig_idx]},
-            ])
+            if cloud_format is not None:
+                messages_batch.append(
+                    build_cloud_messages(
+                        ctx,
+                        all_docs[orig_idx],
+                        all_queries[orig_idx],
+                        system_instruction=system_instruction,
+                        cloud_format=cloud_format,
+                        include_relevance_hint=include_relevance_hint,
+                    )
+                )
+            else:
+                system_content = _build_system_prompt(
+                    ctx, all_docs[orig_idx], system_instruction
+                )
+                messages_batch.append([
+                    {"role": "system", "content": system_content},
+                    {"role": "user", "content": all_queries[orig_idx]},
+                ])
 
         return messages_batch, order
 
@@ -819,35 +876,25 @@ class ContextPilot(ContextIndex):
     
     def _schedule_incremental(self, context_info: List[Tuple]) -> List[int]:
         """
-        Schedule contexts for optimal execution based on search paths.
-        
-        Groups contexts by path prefix and orders by path length descending
-        to maximize cache reuse.
-        
-        Args:
-            context_info: List of (context_idx, request_id, search_path)
-            
-        Returns:
-            List of context indices in scheduled execution order
+        Schedule contexts in DFS pre-order grouped by root prefix so contexts
+        sharing deeper path prefixes always execute consecutively under finite
+        cache windows.
         """
-        # Group by first element of search path
         from collections import defaultdict
         groups = defaultdict(list)
-        
+
         for ctx_idx, req_id, path in context_info:
-            if path:
-                group_key = path[0]
-            else:
-                group_key = -1  # Empty path
-            groups[group_key].append((ctx_idx, len(path)))
-        
-        # Sort within each group by path length descending (longer paths first for cache reuse)
+            group_key = path[0] if path else -1
+            groups[group_key].append((ctx_idx, list(path)))
+
+        # Largest root subtrees first; within each subtree, DFS lexicographic path order
         scheduled = []
-        for group_key in sorted(groups.keys()):
-            items = groups[group_key]
-            items.sort(key=lambda x: -x[1])
+        for group_key, items in sorted(
+            groups.items(), key=lambda kv: (-len(kv[1]), kv[0])
+        ):
+            items.sort(key=lambda x: (x[1], x[0]))
             scheduled.extend([item[0] for item in items])
-        
+
         return scheduled
     
     def _group_by_path_prefix(self, context_info: List[Tuple]) -> List[Tuple[int, List[int]]]:
@@ -1211,21 +1258,62 @@ class ContextPilot(ContextIndex):
             
             # Compute distances from this context to all children at this level
             distances = compute_distances_batch([context], child_docs_list, self.alpha)
-            
-            # Find best matching child with overlap > 0
-            best_j = -1
-            best_distance = float('inf')
-            best_overlap = 0
-            
+
+            # Two-phase prefix-first selection (First-Principles Fix):
+            # Phase 1: strictly prefer children whose leading doc (docs[0]) is in
+            #   context_set (LCP >= 1), maximizing continuous shared prefix weight
+            #   so an unordered LCP=0 sibling can never preempt a real KV-cache prefix hit.
+            # Phase 2: only if no child has LCP >= 1, fall back to min unordered distance.
+            active_tok_lens = getattr(self, "_active_token_lens", None)
+            id_to_str = getattr(self, "_id_to_str", None)
+
+            def _elem_weight(elem_int: int) -> int:
+                if not active_tok_lens:
+                    return 1
+                if elem_int in active_tok_lens:
+                    return active_tok_lens[elem_int]
+                if id_to_str and elem_int in id_to_str:
+                    return active_tok_lens.get(id_to_str[elem_int], 1)
+                return 1
+
+            prefix_best_j = -1
+            prefix_best_key = None
+            prefix_best_overlap = 0
+
+            fallback_best_j = -1
+            fallback_best_dist = float('inf')
+            fallback_best_overlap = 0
+
             for j, (child_id, docs) in enumerate(zip(child_ids, child_docs_list)):
                 overlap = len(context_set & set(docs))
                 if overlap == 0:
                     continue
-                dist = distances[0, j]
-                if dist < best_distance:
-                    best_distance = dist
-                    best_overlap = overlap
-                    best_j = j
+                dist = float(distances[0, j])
+                if docs[0] in context_set:
+                    # Continuous leading prefix weight along docs
+                    prefix_weight = 0
+                    for d in docs:
+                        if d in context_set:
+                            prefix_weight += _elem_weight(d)
+                        else:
+                            break
+                    key = (prefix_weight, overlap, -dist, -j)
+                    if prefix_best_key is None or key > prefix_best_key:
+                        prefix_best_key = key
+                        prefix_best_j = j
+                        prefix_best_overlap = overlap
+                else:
+                    if dist < fallback_best_dist:
+                        fallback_best_dist = dist
+                        fallback_best_overlap = overlap
+                        fallback_best_j = j
+
+            if prefix_best_j >= 0:
+                best_j = prefix_best_j
+                best_overlap = prefix_best_overlap
+            else:
+                best_j = fallback_best_j
+                best_overlap = fallback_best_overlap
             
             if best_j < 0:
                 # No child has overlap at this level

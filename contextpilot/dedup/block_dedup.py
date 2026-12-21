@@ -2,7 +2,7 @@ import hashlib
 import logging
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -114,11 +114,15 @@ def _dedup_text(
     min_block_chars: int,
     chunk_modulus: int,
     pre_seen: Optional[Dict[str, Tuple[int, str, int]]] = None,
+    strict_net_positive: bool = False,
 ) -> Optional[str]:
     """Core dedup loop shared by all entry points.
 
     Returns the deduped text if any blocks were deduped, or None otherwise.
+    When ``strict_net_positive=True``, enforces a net-compression safety gate
+    (``min_block_chars >= 450`` and ``chars_saved >= max(len(ref), len(block)//2)``).
     """
+    eff_min_block = max(min_block_chars, 450) if strict_net_positive else min_block_chars
     if pre_seen:
         for h, origin in pre_seen.items():
             if h not in seen_blocks:
@@ -127,7 +131,7 @@ def _dedup_text(
     blocks = _content_defined_chunking(text, chunk_modulus)
     if len(blocks) < 2:
         for b in blocks:
-            if len(b.strip()) >= min_block_chars:
+            if len(b.strip()) >= eff_min_block:
                 h = _hash_block(b)
                 result.blocks_total += 1
                 if h not in seen_blocks:
@@ -138,7 +142,7 @@ def _dedup_text(
     deduped_count = 0
 
     for block_idx, block in enumerate(blocks):
-        if len(block.strip()) < min_block_chars:
+        if len(block.strip()) < eff_min_block:
             new_blocks.append(block)
             continue
 
@@ -152,7 +156,8 @@ def _dedup_text(
             if orig_msg_idx == -1:
                 result.system_blocks_matched += 1
             chars_saved = len(block) - len(ref)
-            if chars_saved > 0:
+            min_save = max(len(ref), len(block) // 2) if strict_net_positive else 1
+            if chars_saved >= min_save:
                 new_blocks.append(ref)
                 deduped_count += 1
                 result.blocks_deduped += 1
@@ -168,7 +173,7 @@ def _dedup_text(
 
     # Nothing deduped — register all blocks for future lookups
     for block_idx, block in enumerate(blocks):
-        if len(block.strip()) >= min_block_chars:
+        if len(block.strip()) >= eff_min_block:
             h = _hash_block(block)
             if h not in seen_blocks:
                 seen_blocks[h] = (msg_idx, fn_name, block_idx)
@@ -538,3 +543,104 @@ def dedup_responses_api(
             )
 
     return result
+
+
+class ExactChunkDeduplicator:
+    """Prefix-Frozen exact chunk deduplicator for multi-turn tool sessions.
+
+    First-principles multi-turn design:
+      - Never mutates earlier turns (preserving append-only KV prefix caching).
+      - On first observation of a ``chunk_id`` (or exact content SHA-256),
+        returns the full verbatim text and records its turn/location metadata.
+      - On any subsequent repeat read of the same chunk, replaces the duplicate
+        payload with a compact, location-indexed reference header pointing back
+        to the first turn where the verbatim text lives.
+      - Sub-chunk CDC deduplication is disabled by default (``enable_cdc=False``);
+        when explicitly enabled, enforces ``strict_net_positive=True``
+        (``min_block_chars >= 450`` and ``chars_saved >= max(len(ref), len(block)//2)``).
+    """
+
+    def __init__(
+        self,
+        *,
+        enable_cdc: bool = False,
+        cdc_min_block_chars: int = 450,
+    ):
+        self.enable_cdc = enable_cdc
+        self.cdc_min_block_chars = max(450, cdc_min_block_chars)
+        self._seen_chunks: Dict[str, Dict[str, Any]] = {}
+        self._cdc_seen: Dict[str, Tuple[int, str, int]] = {}
+        self._turn_seq: int = 0
+        self.chunks_deduped: int = 0
+        self.cdc_blocks_deduped: int = 0
+        self.chars_saved: int = 0
+
+    def process_chunk(
+        self,
+        content: str,
+        *,
+        chunk_id: Optional[str] = None,
+        source_label: str = "",
+        span_label: str = "",
+        turn_idx: Optional[int] = None,
+        tool_name: str = "read",
+    ) -> Tuple[str, bool]:
+        """Process a retrieved/read chunk for the current turn.
+
+        Returns ``(output_text, was_deduped)``.
+        """
+        self._turn_seq += 1
+        cur_turn = self._turn_seq if turn_idx is None else turn_idx
+        key = chunk_id if chunk_id else hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+        if key in self._seen_chunks:
+            prev = self._seen_chunks[key]
+            loc_parts = [f"id={key}"]
+            if prev["source_label"]:
+                loc_parts.append(f"source={prev['source_label']}")
+            if prev["span_label"]:
+                loc_parts.append(f"span={prev['span_label']}")
+            loc_parts.append(f"first_turn={prev['turn']}")
+            ref = (
+                f"[ALREADY_READ {' | '.join(loc_parts)} — "
+                f"exact verbatim text already provided above; cite from earlier turn]"
+            )
+            if len(content) > len(ref):
+                self.chunks_deduped += 1
+                self.chars_saved += len(content) - len(ref)
+                return ref, True
+            return content, False
+
+        self._seen_chunks[key] = {
+            "turn": cur_turn,
+            "source_label": source_label,
+            "span_label": span_label,
+            "chars": len(content),
+        }
+
+        if self.enable_cdc and len(content) >= self.cdc_min_block_chars:
+            res = DedupResult()
+            deduped = _dedup_text(
+                content,
+                self._cdc_seen,
+                self._turn_seq,
+                tool_name,
+                res,
+                min_block_chars=self.cdc_min_block_chars,
+                chunk_modulus=CHUNK_MODULUS,
+                strict_net_positive=True,
+            )
+            if deduped is not None and len(deduped) < len(content):
+                self.cdc_blocks_deduped += res.blocks_deduped
+                self.chars_saved += len(content) - len(deduped)
+                return deduped, True
+
+        return content, False
+
+    def stats(self) -> Dict[str, int]:
+        return {
+            "unique_chunks_seen": len(self._seen_chunks),
+            "chunks_deduped": self.chunks_deduped,
+            "cdc_blocks_deduped": self.cdc_blocks_deduped,
+            "chars_saved": self.chars_saved,
+        }

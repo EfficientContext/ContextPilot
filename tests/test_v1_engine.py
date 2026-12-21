@@ -813,3 +813,23 @@ def test_smallest_child_first_dfs_dominates_on_lazy_lcp_caches():
     small_first_hits = _lazy_lcp_hits(res.scheduled_order)
     large_first_hits = _lazy_lcp_hits(list(reversed(res.scheduled_order)))
     assert small_first_hits > large_first_hits
+
+
+def test_legal_space_collapsed_document_unitizer_zero_mid_word_splits():
+    """Space-collapsed SEC/EDGAR contracts must split on clause/sentence bounds, never mid-word."""
+    contract = (
+        "1. DEFINITIONS AND INTERPRETATION. The parties agree to these terms, including Inc. and Ltd. entities. "
+        "    1.1 Confidentiality means all non-public technical specifications and commercial agreements provided herein. "
+        "    1.2 Authorised Persons include employees and legal counsel bound by written obligations. "
+        "    2. LIMITATION OF LIABILITY. Neither party shall be liable for indirect or consequential damages arising under Section 10.4. "
+        "    2.1 Each Party shall indemnify the other against third-party intellectual property infringement claims. "
+        "    3. GOVERNING LAW. This Agreement shall be governed by and construed in accordance with the laws of Delaware."
+    )
+    unitizer = StructuredUnitizer(UnitizerConfig(max_unit_chars=260))
+    res = unitizer.unitize(contract, source_uri="cuad_010.txt")
+    assert res.detected_kind == ContentKind.DOCUMENT
+    assert len(res.units) >= 2
+    for u in res.units:
+        # Must end cleanly on punctuation (never sliced mid-word like 'regulatio|ns')
+        assert u.text.rstrip()[-1] in ".!?;:)\"]"
+    assert any("LIMITATION OF LIABILITY" in u.header_prefix or "LIMITATION OF LIABILITY" in u.text for u in res.units)

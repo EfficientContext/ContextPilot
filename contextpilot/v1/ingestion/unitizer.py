@@ -33,9 +33,68 @@ class ContentKind(str, Enum):
 
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 _DOC_HEADING_RE = re.compile(
-    r"^(?:#{1,6}\s+.+|(?:ARTICLE|SECTION|CLAUSE)\s+[IVXLCDM\d]+[\.:\s].*|第[一二三四五六七八九十百千万\d]+[条款章节].*)$",
+    r"^(?:#{1,6}\s+.+|(?:ARTICLE|SECTION|CLAUSE|SCHEDULE|EXHIBIT)\s+[IVXLCDM\d]+[\.:\s].*|\d{1,2}\.\s+[A-Z][A-Za-z&/\-, ]{2,50}|第[一二三四五六七八九十百千万\d]+[条款章节].*)$",
     re.IGNORECASE,
 )
+_INLINE_LEGAL_CLAUSE_RE = re.compile(
+    r"(?:\n\s*\n+"
+    r"|(?<=[.!?;:\")\]])\s+(?=(?:ARTICLE|SECTION|CLAUSE|SCHEDULE|EXHIBIT|ANNEX|APPENDIX)\s+[IVXLCDM\d]+\b)"
+    r"|(?<=[.!?;:\")\]])\s+(?=\d{1,2}\.\s+[A-Z][A-Za-z&/\-, ]{2,45}(?:\.|;|\s{2,}|\n))"
+    r"|\s{2,}(?=\d{1,2}\.\d{1,2}(?:\.\d+)?\.?\s+)"
+    r"|\s{2,}(?=\((?:[ivxlcdm]{1,4}|[a-z]|[A-Z]|\d{1,2})\)\s+[A-Z\"])"
+    r")"
+)
+_LEGAL_ABBREV = frozenset({
+    "inc", "ltd", "corp", "co", "llc", "llp", "no", "nos", "sec", "art", "cl", "par",
+    "etc", "vs", "v", "mr", "ms", "dr", "st", "u.s", "e.g", "i.e", "p.m", "a.m",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+})
+
+
+def _split_text_sentence_safe(text: str, max_chars: int) -> List[str]:
+    """Split oversized prose on clause/sentence/whitespace boundaries (never mid-word)."""
+    if len(text) <= max_chars:
+        return [text]
+    clause_cuts = sorted({
+        m.end()
+        for m in _INLINE_LEGAL_CLAUSE_RE.finditer(text)
+        if text[max(0, m.start() - 140):m.start()].rstrip()[-1:] in (".", "!", "?", ";", ":", ")", "\"", "]")
+    })
+    sent_cuts: List[int] = []
+    for m in re.finditer(r"[.?!;]\s+(?=[A-Z\"'(\d])|[。！？；]", text):
+        ep = m.start()
+        if text[ep] == ".":
+            tm = re.search(r"([A-Za-z.]+)$", text[max(0, ep - 12):ep])
+            if tm and (tm.group(1).lower() in _LEGAL_ABBREV or len(tm.group(1)) == 1):
+                continue
+            if ep > 0 and text[ep - 1].isdigit():
+                continue
+        sent_cuts.append(m.end())
+
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        limit = min(n, pos + max_chars)
+        if limit == n:
+            end = n
+        else:
+            min_cut = pos + int(max_chars * 0.55)
+            c1 = [x for x in clause_cuts if min_cut <= x <= limit]
+            if c1:
+                end = c1[-1]
+            else:
+                c2 = [x for x in sent_cuts if min_cut <= x <= limit]
+                if c2:
+                    end = c2[-1]
+                else:
+                    sp = text.rfind(" ", min_cut, limit)
+                    end = (sp + 1) if sp > pos else limit
+        seg = text[pos:end].strip()
+        if seg:
+            out.append(seg)
+        pos = end
+    return out or [text]
 
 
 def fingerprint_text(text: str) -> Tuple[int, str]:
@@ -78,9 +137,15 @@ class PlainTextSplitter:
         if len(text) <= max_chars:
             return [("", text)]
         paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-        if len(paras) <= 1:
+        expanded: List[str] = []
+        for p in paras:
+            if len(p) <= max_chars:
+                expanded.append(p)
+            else:
+                expanded.extend(_split_text_sentence_safe(p, max_chars))
+        if len(expanded) <= 1:
             return [("", text)]
-        return _pack_segments(paras, max_chars, joiner="\n\n")
+        return _pack_segments(expanded, max_chars, joiner="\n\n")
 
 
 class JsonSplitter:
@@ -293,16 +358,37 @@ class DocumentHeadingSplitter:
         if source_uri.lower().endswith((".md", ".rst")):
             return True
         lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
-        return sum(1 for ln in lines if _DOC_HEADING_RE.match(ln)) >= 2
+        if sum(1 for ln in lines if _DOC_HEADING_RE.match(ln)) >= 2:
+            return True
+        # Also recognize space-collapsed legal filings (e.g. SEC/EDGAR contracts)
+        inline_hits = len(_INLINE_LEGAL_CLAUSE_RE.findall(text))
+        return inline_hits >= 3
 
     def split(self, text: str, max_chars: int) -> List[Tuple[str, str]]:
         if len(text) <= max_chars:
             return [("", text)]
 
+        lines = text.splitlines()
+        line_headings = sum(1 for ln in lines if _DOC_HEADING_RE.match(ln.strip()))
+        if line_headings < 2 and len(_INLINE_LEGAL_CLAUSE_RE.findall(text)) >= 3:
+            # Space-collapsed legal document: split on exact legal clause/sentence boundaries
+            pieces = _split_text_sentence_safe(text, max_chars)
+            chunks_inline: List[Tuple[str, str]] = []
+            active_hdr = ""
+            for piece in pieces:
+                hm = re.search(
+                    r"((?:ARTICLE|SECTION|CLAUSE)\s+[IVXLCDM\d]+[^\n.]{0,40}|\d{1,2}\.\s+[A-Z][A-Za-z&/\- ]{2,35})",
+                    piece[:320],
+                )
+                if hm:
+                    active_hdr = hm.group(1).strip()
+                chunks_inline.append((active_hdr, piece))
+            return chunks_inline or [("", text)]
+
         sections: List[Tuple[str, str]] = []
         cur_heading = ""
         cur_lines: List[str] = []
-        for ln in text.splitlines():
+        for ln in lines:
             if _DOC_HEADING_RE.match(ln.strip()) and cur_lines:
                 sections.append((cur_heading, "\n".join(cur_lines).strip()))
                 cur_heading = ln.strip()
@@ -325,7 +411,14 @@ class DocumentHeadingSplitter:
                 if buf:
                     chunks.append((buf_hdr, "\n\n".join(buf)))
                     buf, buf_hdr, buf_len = [], "", 0
-                paras = [p.strip() for p in re.split(r"\n\s*\n", sec) if p.strip()]
+                raw_paras = [p.strip() for p in re.split(r"\n\s*\n", sec) if p.strip()]
+                paras: List[str] = []
+                inner_budget = max(120, max_chars - len(hdr) - 4)
+                for rp in raw_paras:
+                    if len(rp) <= inner_budget:
+                        paras.append(rp)
+                    else:
+                        paras.extend(_split_text_sentence_safe(rp, inner_budget))
                 p_cur: List[str] = []
                 p_len = len(hdr) + 2
                 for p in paras:

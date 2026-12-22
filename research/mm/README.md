@@ -27,6 +27,8 @@ region-level reuse (duplicate image tokens inside and across pages).
 | `group-search-2026-12-09.md` | Scoring whole 6-page groups instead of single pages (free check) | No real gain (at most 2 questions); captions lack the question's words |
 | `model-search-2026-12-09.md` | The model picks pages from the chapter's captions (text only), mapped to groups | All evidence found 40 vs 29 (1 group), 54 vs 45 (2); 2 groups: 39 of 59 right, best yet; 1 group: same accuracy with 6 pages and faster |
 | `crop-2026-12-09.md` | Cropping blank page borders before sending | 6% fewer image tokens, 3% less waiting, same accuracy; most blank space is inside the page |
+| `block-size-2026-12-22.md` | Block sizes 6, 8, 10 on the GPU; scene blocks (no GPU) | Keep 6: bigger blocks find more evidence but answer no more questions and are slower; our usual cut was lucky (average reuse 27 to 31%) |
+| `snapshots-2026-12-22.md` | Saving Reader B's summary every 3,328 or 6,656 tokens | Once per block (6,656) works: reuse 31% to 37%, same accuracy, wait only slightly shorter; saving twice as often gains nothing |
 
 ## Scripts
 
@@ -45,6 +47,11 @@ region-level reuse (duplicate image tokens inside and across pages).
 | `group_search.py` | Group-level search, recall check without the GPU |
 | `model_search.py` | Model-based page search over captions, recall and timing |
 | `crop_pages.py` | Crop flat page borders; accuracy and speed vs uncropped |
+| `block_search.py` | Score any block size, start or scene cut without a GPU |
+| `block_runs.py` | GPU runs for block sizes, three starts each |
+| `snapshot_probe.py` | Small test: what is reused when only the first block matches |
+| `serve_snapshots.sh`, `warm_images.py` | Start vLLM with regular saves; load all page images after a restart |
+| `scene_breaks.py` | Ask the model where scenes start in each chapter |
 
 The scripts expect the box layout (`/root/mm/data`, vLLM on `localhost:8000`,
 the vLLM venv at `/root/vllm`).
